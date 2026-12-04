@@ -216,3 +216,8 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Local markdown notes and Windows metadata
+*.md
+!README.md
+*:Zone.Identifier

@@ -45,7 +45,8 @@ INSTALLED_APPS = [
     'corsheaders',
     'accounts',
     'projects',
-    'issues'
+    'issues',
+    'django_celery_beat',
 ]
 
 MIDDLEWARE = [
@@ -136,33 +137,28 @@ STATICFILES_DIRS=[
 MEDIA_ROOT=Path(BASE_DIR/"media")
 MEDIA_URL='/media/'
 
-# ============================================================================
-# Django REST Framework Configuration
-# ============================================================================
 REST_FRAMEWORK = {
-    # Authentication: JWT token (for React/API) + session (for browser/admin)
     'DEFAULT_AUTHENTICATION_CLASSES': (
         'rest_framework_simplejwt.authentication.JWTAuthentication',
         'rest_framework.authentication.SessionAuthentication',
     ),
 
-    # Permissions: require authentication by default
+  
     'DEFAULT_PERMISSION_CLASSES': (
         'rest_framework.permissions.IsAuthenticated',
     ),
 
-    # Pagination: limit list results so users don't get 10,000 items at once
     'DEFAULT_PAGINATION_CLASS': 'rest_framework.pagination.PageNumberPagination',
     'PAGE_SIZE': 20,
 
-    # Filtering: search, order, and django-filter backends
+    
     'DEFAULT_FILTER_BACKENDS': (
         'django_filters.rest_framework.DjangoFilterBackend',
         'rest_framework.filters.SearchFilter',
         'rest_framework.filters.OrderingFilter',
     ),
 
-    # Throttling: rate limiting to prevent abuse
+
     'DEFAULT_THROTTLE_CLASSES': (
         'rest_framework.throttling.AnonRateThrottle',
         'rest_framework.throttling.UserRateThrottle',
@@ -173,9 +169,6 @@ REST_FRAMEWORK = {
     },
 }
 
-# ============================================================================
-# Simple JWT Configuration
-# ============================================================================
 from datetime import timedelta
 
 SIMPLE_JWT = {
@@ -183,15 +176,10 @@ SIMPLE_JWT = {
     'REFRESH_TOKEN_LIFETIME': timedelta(days=1),
 }
 
-# ============================================================================
-# CORS Configuration (for React frontend)
-# ============================================================================
+
 CORS_ALLOW_ALL_ORIGINS = True
 CORS_ALLOW_CREDENTIALS = True
 
-# ============================================================================
-# Static files for React frontend build
-# ============================================================================
 STATIC_URL = 'static/'
 STATICFILES_DIRS = [
     BASE_DIR / 'static',
@@ -201,3 +189,36 @@ STATIC_ROOT = BASE_DIR / 'staticfiles'
 
 MEDIA_ROOT = Path(BASE_DIR / "media")
 MEDIA_URL = '/media/'
+
+
+import os as _os
+
+CELERY_BROKER_URL = _os.getenv(
+    "CELERY_BROKER_URL",
+    "amqp://smashup:smashup@localhost:5672/smashup",
+)
+
+CELERY_RESULT_BACKEND = _os.getenv("CELERY_RESULT_BACKEND", "django-db")
+
+
+CELERY_RESULT_EXPIRES = int(_os.getenv("CELERY_RESULT_EXPIRES", "3600"))
+
+CELERY_ACCEPT_CONTENT = ["json"]
+CELERY_TASK_SERIALIZER = "json"
+CELERY_RESULT_SERIALIZER = "json"
+
+CELERY_TIMEZONE = _os.getenv("CELERY_TIMEZONE", "UTC")
+
+
+CELERY_TASK_TRACK_STARTED = _os.getenv("CELERY_TASK_TRACK_STARTED", "True") == "True"
+
+
+CELERY_TASK_SOFT_TIME_LIMIT = int(_os.getenv("CELERY_TASK_SOFT_TIME_LIMIT", "300"))
+CELERY_TASK_TIME_LIMIT = int(_os.getenv("CELERY_TASK_TIME_LIMIT", "360"))
+
+
+CELERY_BROKER_CONNECTION_RETRY_ON_STARTUP = (
+    _os.getenv("CELERY_BROKER_CONNECTION_RETRY_ON_STARTUP", "True") == "True"
+)
+
+CELERY_BROKER_HEARTBEAT = int(_os.getenv("CELERY_BROKER_HEARTBEAT", "30"))
