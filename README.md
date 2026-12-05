@@ -58,6 +58,7 @@ graph TD
     class FASTAPI,DJANGO api
     class CELERY worker
 ```
+
 ```mermaid
 graph TD
     subgraph "Company Enrichment Workflow"
