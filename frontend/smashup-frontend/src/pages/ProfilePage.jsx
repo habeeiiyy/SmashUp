@@ -1,12 +1,10 @@
 import { useState, useEffect } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { issuesAPI, authAPI } from '../api';
+import { authAPI } from '../api';
 import { Card, Toast, useFlash, Badge } from '../components';
-import { StatusBadge, PriorityBadge } from '../components';
 
 export const ProfilePage = () => {
   const [user, setUser] = useState(null);
-  const [issues, setIssues] = useState([]);
   const [loading, setLoading] = useState(true);
   const [isEditing, setIsEditing] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -62,18 +60,6 @@ export const ProfilePage = () => {
         position: currentPosition,
         company: currentCompany,
       });
-
-      const response = await issuesAPI.list();
-      const allIssues = response.data.results || response.data;
-      setIssues(
-        allIssues.filter((i) => {
-          if (currentUserId && String(i.created_by) === String(currentUserId)) return true;
-          if (currentUsername && i.created_by === currentUsername) return true;
-          if (i.created_by?.id && String(i.created_by.id) === String(currentUserId)) return true;
-          if (i.created_by?.username && i.created_by.username === currentUsername) return true;
-          return false;
-        })
-      );
     } catch (err) {
       show('Failed to load profile', 'error');
     } finally {
@@ -244,29 +230,6 @@ export const ProfilePage = () => {
           </form>
         )}
 
-        <div className="pt-4 border-t border-github-border">
-          <h2 className="text-sm font-medium text-github-secondaryText mb-4">Your issues ({issues.length})</h2>
-          {issues.length === 0 ? (
-            <div className="p-4 text-center text-github-secondaryText text-sm">No issues created yet.</div>
-          ) : (
-            <div className="space-y-2">
-              {issues.map((issue) => (
-                <div key={issue.id} className="flex items-center justify-between p-2 rounded-md hover:bg-github-secondary transition-colors">
-                  <div className="flex items-center gap-2">
-                    <Link to={`/issues/${issue.id}`} className="text-github-text hover:text-github-blue transition-colors">
-                      {issue.title}
-                    </Link>
-                    <Badge variant="secondary" className="text-[10px]">{issue.category}</Badge>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <StatusBadge status={issue.status} />
-                    <PriorityBadge priority={issue.priority} />
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
       </Card>
     </div>
   );

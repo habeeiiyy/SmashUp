@@ -1,100 +1,102 @@
 from django.contrib.auth import get_user_model
 from django.contrib.auth.forms import AuthenticationForm
-from django.contrib.auth import login
-from django.utils.http import url_has_allowed_host_and_scheme
 from rest_framework import status
 from rest_framework.decorators import api_view, permission_classes
-from rest_framework.permissions import AllowAny
+from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
+from rest_framework_simplejwt.exceptions import TokenError
 from rest_framework_simplejwt.tokens import RefreshToken
+
 from .forms import RegisterationForm
 from .models import Profile
+from .serializers import ProfileSerializer
 
 User = get_user_model()
 
 
-@api_view(['POST'])
+def _jwt_auth_payload(user):
+    refresh = RefreshToken.for_user(user)
+    return {
+        "access": str(refresh.access_token),
+        "refresh": str(refresh),
+        "user": {
+            "id": user.id,
+            "username": user.username,
+            "email": user.email,
+        },
+    }
+
+
+@api_view(["POST"])
 @permission_classes([AllowAny])
 def register_api(request):
     form = RegisterationForm(request.data)
     if form.is_valid():
         user = form.save()
-        refresh = RefreshToken.for_user(user)
-        return Response({
-            'access': str(refresh.access_token),
-            'refresh': str(refresh),
-            'user': {
-                'id': user.id,
-                'username': user.username,
-                'email': user.email,
-            }
-        }, status=status.HTTP_201_CREATED)
-    errors = {}
-    for field, field_errors in form.errors.items():
-        errors[field] = field_errors
-    return Response({'errors': errors}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(_jwt_auth_payload(user), status=status.HTTP_201_CREATED)
+    errors = {field: list(field_errors) for field, field_errors in form.errors.items()}
+    return Response({"errors": errors}, status=status.HTTP_400_BAD_REQUEST)
 
 
-@api_view(['POST'])
+@api_view(["POST"])
 @permission_classes([AllowAny])
 def login_api(request):
-    form = AuthenticationForm(request, data=request.data)
+    data = request.data.copy() if hasattr(request.data, "copy") else dict(request.data)
+    identifier = (data.get("username") or data.get("email") or "").strip()
+
+    # Allow logging in with either username or email while keeping Django's AuthenticationForm.
+    if identifier and "@" in identifier:
+        matched_user = User.objects.filter(email__iexact=identifier).first()
+        if matched_user:
+            data["username"] = matched_user.username
+    elif identifier:
+        data["username"] = identifier
+
+    form = AuthenticationForm(request, data=data)
     if form.is_valid():
         user = form.get_user()
-        login(request, user)
-        refresh = RefreshToken.for_user(user)
-        return Response({
-            'access': str(refresh.access_token),
-            'refresh': str(refresh),
-            'user': {
-                'id': user.id,
-                'username': user.username,
-                'email': user.email,
-            }
-        })
-    return Response({
-        'errors': {'non_field_errors': ['Invalid username or password.']}
-    }, status=status.HTTP_400_BAD_REQUEST)
+        return Response(_jwt_auth_payload(user))
+
+    return Response(
+        {"errors": {"non_field_errors": ["Invalid username or password."]}},
+        status=status.HTTP_400_BAD_REQUEST,
+    )
 
 
-@api_view(['POST'])
+@api_view(["POST"])
+@permission_classes([AllowAny])
 def logout_api(request):
+    refresh_token = request.data.get("refresh")
+    if not refresh_token:
+        return Response(
+            {"detail": "Refresh token is required."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
     try:
-        refresh_token = request.data.get('refresh')
-        if refresh_token:
-            token = RefreshToken(refresh_token)
-            token.blacklist()
-    except Exception:
-        pass
-    return Response({'detail': 'Logged out successfully'})
+        token = RefreshToken(refresh_token)
+        token.blacklist()
+    except TokenError:
+        return Response(
+            {"detail": "Invalid or expired refresh token."},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+    return Response({"detail": "Logged out successfully"})
 
 
-@api_view(['GET', 'PUT', 'PATCH'])
+@api_view(["GET", "PUT", "PATCH"])
+@permission_classes([IsAuthenticated])
 def user_profile_api(request):
-    user = request.user
-    if not user or not user.is_authenticated:
-        return Response({'detail': 'Authentication credentials were not provided.'}, status=status.HTTP_401_UNAUTHORIZED)
+    profile, _ = Profile.objects.get_or_create(user=request.user)
 
-    profile, _ = Profile.objects.get_or_create(user=user)
+    if request.method in ["PUT", "PATCH"]:
+        serializer = ProfileSerializer(
+            profile,
+            data=request.data,
+            partial=(request.method == "PATCH"),
+        )
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        return Response(serializer.data)
 
-    if request.method in ['PUT', 'PATCH']:
-        bio = request.data.get('bio', None)
-        position = request.data.get('position', None)
-        company = request.data.get('company', None)
-
-        if bio is not None:
-            profile.bio = bio
-        if position is not None:
-            profile.position = position
-        if company is not None:
-            profile.company = company
-        profile.save()
-
-    return Response({
-        'id': user.id,
-        'username': user.username,
-        'email': user.email,
-        'bio': profile.bio,
-        'position': profile.position,
-        'company': profile.company,
-    })
+    serializer = ProfileSerializer(profile)
+    return Response(serializer.data)

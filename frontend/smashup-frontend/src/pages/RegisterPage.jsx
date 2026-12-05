@@ -94,7 +94,7 @@ export const RegisterPage = () => {
             <span className="text-github-orange font-bold text-lg">Up</span>
           </div>
           <h1 className="text-lg font-medium text-github-text mb-1">Create account</h1>
-          <p className="text-github-secondaryText text-sm">Join SmashUp and start tracking issues</p>
+          <p className="text-github-secondaryText text-sm">Join SmashUp Company Intelligence</p>
 
           {toasts.map((t) => (
             <Toast key={t.id} toast={t} onClose={hide} />

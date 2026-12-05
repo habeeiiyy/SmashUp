@@ -1,26 +1,27 @@
-from django.test import TestCase
-
-# Create your tests here.
 from django.contrib.auth.models import User
+from django.test import TestCase
+from rest_framework.test import APIClient
 
-from .forms import RegisterationForm
+from .forms import RegisterationForm, UpdateProfileForm
+from .models import Profile
+
 
 class RegistrationFormTests(TestCase):
     def test_user_can_register_without_email(self):
-        form=RegisterationForm(
+        form = RegisterationForm(
             data={
-                "username":"user1",
-                "email":"",
+                "username": "user1",
+                "email": "",
                 "password1": "StrongPassword123!",
-            "password2": "StrongPassword123!",
-            })
+                "password2": "StrongPassword123!",
+            }
+        )
         self.assertTrue(form.is_valid())
-
 
     def test_second_user_can_register_without_email(self):
         User.objects.create_user(
             username="User1",
-            password="StrongPassword123!"
+            password="StrongPassword123!",
         )
 
         form = RegisterationForm(
@@ -41,9 +42,84 @@ class RegistrationFormTests(TestCase):
         self.assertEqual(User.objects.filter(email="").count(), 2)
 
 
-from .models import Profile
-from .forms import UpdateProfileForm
-from rest_framework.test import APIClient
+class AuthAPITests(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+        self.user = User.objects.create_user(
+            username="alice",
+            email="alice@example.com",
+            password="StrongPassword123!",
+        )
+
+    def test_register_api_returns_jwt_tokens(self):
+        response = self.client.post(
+            "/api/auth/register/",
+            {
+                "username": "bob",
+                "email": "bob@example.com",
+                "password1": "StrongPassword123!",
+                "password2": "StrongPassword123!",
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, 201)
+        self.assertIn("access", response.data)
+        self.assertIn("refresh", response.data)
+        self.assertEqual(response.data["user"]["username"], "bob")
+
+    def test_login_with_username_and_email(self):
+        username_resp = self.client.post(
+            "/api/auth/login/",
+            {"username": "alice", "password": "StrongPassword123!"},
+            format="json",
+        )
+        self.assertEqual(username_resp.status_code, 200)
+        self.assertIn("access", username_resp.data)
+
+        email_resp = self.client.post(
+            "/api/auth/login/",
+            {"username": "ALICE@example.com", "password": "StrongPassword123!"},
+            format="json",
+        )
+        self.assertEqual(email_resp.status_code, 200)
+        self.assertEqual(email_resp.data["user"]["username"], "alice")
+
+    def test_logout_blacklists_refresh_token(self):
+        login_resp = self.client.post(
+            "/api/auth/login/",
+            {"username": "alice", "password": "StrongPassword123!"},
+            format="json",
+        )
+        refresh_token = login_resp.data["refresh"]
+
+        logout_resp = self.client.post(
+            "/api/auth/logout/",
+            {"refresh": refresh_token},
+            format="json",
+        )
+        self.assertEqual(logout_resp.status_code, 200)
+
+        refresh_resp = self.client.post(
+            "/api/auth/token/refresh/",
+            {"refresh": refresh_token},
+            format="json",
+        )
+        self.assertEqual(refresh_resp.status_code, 401)
+
+    def test_logout_requires_valid_refresh_token(self):
+        missing_resp = self.client.post("/api/auth/logout/", {}, format="json")
+        self.assertEqual(missing_resp.status_code, 400)
+
+        invalid_resp = self.client.post(
+            "/api/auth/logout/",
+            {"refresh": "not-a-valid-token"},
+            format="json",
+        )
+        self.assertEqual(invalid_resp.status_code, 400)
+
+    def test_profile_requires_authentication(self):
+        response = self.client.get("/api/auth/profile/")
+        self.assertEqual(response.status_code, 401)
 
 
 class ProfileUpdateTests(TestCase):
@@ -88,9 +164,7 @@ class ProfileUpdateTests(TestCase):
         self.assertEqual(response.data["position"], "Backend Developer")
         self.assertEqual(response.data["company"], "Innovate Ltd")
 
-        # Verify DB updated
         self.user.profile.refresh_from_db()
         self.assertEqual(self.user.profile.bio, "Loving SmashUp!")
         self.assertEqual(self.user.profile.position, "Backend Developer")
         self.assertEqual(self.user.profile.company, "Innovate Ltd")
-

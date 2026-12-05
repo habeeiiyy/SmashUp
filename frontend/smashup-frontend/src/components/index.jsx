@@ -1,6 +1,6 @@
 import React from 'react';
 import { NavLink, useLocation } from 'react-router-dom';
-import { LogOut, Mail, User, Home, Briefcase, AlertCircle, CheckCircle, Info } from 'lucide-react';
+import { LogOut, User, Home, AlertCircle, CheckCircle, Info } from 'lucide-react';
 
 export const Navbar = ({ onLogout }) => {
   const location = useLocation();
@@ -8,8 +8,6 @@ export const Navbar = ({ onLogout }) => {
 
   const navItems = [
     { name: 'Home', href: '/', icon: Home },
-    { name: 'Projects', href: '/projects', icon: Briefcase },
-    { name: 'Issues', href: '/issues', icon: Mail },
     { name: 'Profile', href: '/profile', icon: User },
   ];
 
@@ -245,29 +243,6 @@ export const Badge = ({ children, variant = 'secondary', className = '' }) => {
       {children}
     </span>
   );
-};
-
-export const StatusBadge = ({ status }) => {
-  const config = {
-    OPEN: { variant: 'blue', label: 'Open' },
-    IN_PROGRESS: { variant: 'primary', label: 'In progress' },
-    IN_REVIEW: { variant: 'purple', label: 'In review' },
-    RESOLVED: { variant: 'green', label: 'Resolved' },
-    CLOSED: { variant: 'secondary', label: 'Closed' },
-  };
-  const c = config[status] || config.CLOSED;
-  return <Badge variant={c.variant}>{c.label}</Badge>;
-};
-
-export const PriorityBadge = ({ priority }) => {
-  const config = {
-    LOW: { variant: 'green', label: 'Low' },
-    MEDIUM: { variant: 'blue', label: 'Medium' },
-    HIGH: { variant: 'orange', label: 'High' },
-    CRITICAL: { variant: 'red', label: 'Critical' },
-  };
-  const c = config[priority] || config.MEDIUM;
-  return <Badge variant={c.variant}>{c.label}</Badge>;
 };
 
 export const Card = ({ children, className = '' }) => {
