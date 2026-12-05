@@ -28,6 +28,69 @@ Not just another directory.
 I want to build something that helps people understand companies, discover opportunities, and explore the startup ecosystem more intelligently.
 
 ```mermaid
+graph TD
+    subgraph "Company Enrichment Workflow"
+        direction TB
+        REACT[React] -->|HTTPS / REST| DJANGO[Django]
+        REACT -->|Poll job status| DJANGO
+        DJANGO -.->|Return Job ID & status JSON| REACT
+
+        DJANGO -->|ORM queries| PGSQL[(PostgreSQL)]
+        PGSQL -.->|Query results| DJANGO
+
+        DJANGO -->|Enqueue task| RABBITMQ[(RabbitMQ)]
+        RABBITMQ -->|Deliver task| CELERY[Celery Worker]
+
+        CELERY -->|Internal HTTP request| FASTAPI[FastAPI]
+        FASTAPI -->|Research / API calls| EXTERNAL[External services]
+        EXTERNAL -.->|Raw data & LLM output| FASTAPI
+        FASTAPI -.->|Structured JSON result| CELERY
+
+        CELERY -->|Save result and update job| PGSQL
+    end
+
+    classDef external fill:#f9f,stroke:#333,stroke-width:2px
+    classDef db fill:#bbf,stroke:#333,stroke-width:2px
+    classDef api fill:#bfb,stroke:#333,stroke-width:2px
+    classDef worker fill:#fdb,stroke:#333,stroke-width:2px
+    class EXTERNAL external
+    class PGSQL,RABBITMQ db
+    class FASTAPI,DJANGO api
+    class CELERY worker
+```
+```mermaid
+graph TD
+    subgraph "Company Enrichment Workflow"
+        direction TB
+        REACT[React] -->|HTTPS / REST| DJANGO[Django]
+        REACT -->|Poll job status| DJANGO
+        DJANGO -.->|Return Job ID & status JSON| REACT
+
+        DJANGO -->|ORM queries| PGSQL[(PostgreSQL)]
+        PGSQL -.->|Query results| DJANGO
+
+        DJANGO -->|Enqueue task| RABBITMQ[(RabbitMQ)]
+        RABBITMQ -->|Deliver task| CELERY[Celery Worker]
+
+        CELERY -->|Internal HTTP request| FASTAPI[FastAPI]
+        FASTAPI -->|Research / API calls| EXTERNAL[External services]
+        EXTERNAL -.->|Raw data & LLM output| FASTAPI
+        FASTAPI -.->|Structured JSON result| CELERY
+
+        CELERY -->|Save result and update job| PGSQL
+    end
+
+    classDef external fill:#f9f,stroke:#333,stroke-width:2px
+    classDef db fill:#bbf,stroke:#333,stroke-width:2px
+    classDef api fill:#bfb,stroke:#333,stroke-width:2px
+    classDef worker fill:#fdb,stroke:#333,stroke-width:2px
+    class EXTERNAL external
+    class PGSQL,RABBITMQ db
+    class FASTAPI,DJANGO api
+    class CELERY worker
+```
+
+```mermaid
 erDiagram
     USER ||--o{ ENRICHMENT_JOB : "creates"
     COMPANY ||--o{ ENRICHMENT_JOB : "tracked_by"
