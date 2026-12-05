@@ -27,4 +27,51 @@ Not just another directory.
 
 I want to build something that helps people understand companies, discover opportunities, and explore the startup ecosystem more intelligently.
 
+```mermaid
+erDiagram
+    USER ||--o{ ENRICHMENT_JOB : "creates"
+    COMPANY ||--o{ ENRICHMENT_JOB : "tracked_by"
+    COMPANY ||--o{ COMPANY_SOURCE : "evidenced_by"
+
+    USER {
+        int id PK
+        string email
+        string password
+        datetime created_at
+    }
+
+    COMPANY {
+        int id PK
+        string name
+        string website
+        string industry
+        string location
+        int employee_count
+        json tech_stack
+        string hiring_status
+        datetime enriched_at
+    }
+
+    ENRICHMENT_JOB {
+        int id PK
+        int user_id FK
+        int company_id FK "nullable"
+        string status
+        string task_id
+        string error_message
+        datetime created_at
+        datetime completed_at
+    }
+
+    COMPANY_SOURCE {
+        int id PK
+        int company_id FK
+        string source_url
+        string source_type
+        datetime retrieved_at
+    }
+```
+
+
+
 **Something greater is coming. Stay tuned.**
