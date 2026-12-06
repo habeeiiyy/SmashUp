@@ -62,3 +62,11 @@ export const authAPI = {
   getProfile: () => api.get('/auth/profile/'),
   updateProfile: (data) => api.patch('/auth/profile/', data),
 };
+
+export const companiesAPI = {
+  list: () => api.get('/companies/'),
+  get: (id) => api.get(`/companies/${id}/`),
+  enrich: (data) => api.post('/companies/enrich/', data),
+  getJob: (jobId) => api.get(`/companies/jobs/${jobId}/`),
+  refreshLogo: (companyId) => api.post(`/companies/${companyId}/refresh-logo/`),
+};

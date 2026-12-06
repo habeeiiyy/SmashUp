@@ -1,141 +1,78 @@
-# SmashUp 🚀
+# SmashUp — AI-Powered Company Intelligence Platform
 
-> **Something greater is in the making.**
+SmashUp is evolving into an AI-powered Company Intelligence Platform built with **Django**, **Django REST Framework**, **Celery + RabbitMQ**, **PostgreSQL**, and **React**.
 
-SmashUp is evolving.
+---
 
-What started as a project is now becoming something bigger. I'm transforming SmashUp into an AI-powered Company Intelligence Platform designed to make company research, discovery, and opportunity exploration smarter and more accessible.
+## Architecture & Diagrams
+- [System Architecture](diagrams/System-architecture.md)
+- [Company Enrichment Workflow](diagrams/comapany-enrichment.md)
+- [Database ERD](diagrams/database-erd.md)
 
-I'm rethinking the architecture, rebuilding the foundation, and exploring what's possible with modern backend engineering and AI technologies.
+---
 
-### What's coming?
-- AI-powered company research and enrichment.
-- Structured company intelligence and technology insights.
-- Verified job opportunities from trusted official sources.
-- Natural-language company discovery and search.
-- Intelligent market research and startup idea validation.
+## Local Setup
 
-### Current Status
+### 1. Start RabbitMQ (Celery Broker)
+```bash
+docker compose up -d
+```
+RabbitMQ Management UI runs at `http://localhost:15672`.
 
-🚧 **Under Development — Major Transformation**
-
-I'm currently redesigning the architecture and rebuilding SmashUp from the ground up. Existing features may be unavailable or change significantly during this transition.
-
-### The Vision
-
-Not just another directory.
-
-I want to build something that helps people understand companies, discover opportunities, and explore the startup ecosystem more intelligently.
-
-```mermaid
-graph TD
-    subgraph "Company Enrichment Workflow"
-        direction TB
-        REACT[React] -->|HTTPS / REST| DJANGO[Django]
-        REACT -->|Poll job status| DJANGO
-        DJANGO -.->|Return Job ID & status JSON| REACT
-
-        DJANGO -->|ORM queries| PGSQL[(PostgreSQL)]
-        PGSQL -.->|Query results| DJANGO
-
-        DJANGO -->|Enqueue task| RABBITMQ[(RabbitMQ)]
-        RABBITMQ -->|Deliver task| CELERY[Celery Worker]
-
-        CELERY -->|Internal HTTP request| FASTAPI[FastAPI]
-        FASTAPI -->|Research / API calls| EXTERNAL[External services]
-        EXTERNAL -.->|Raw data & LLM output| FASTAPI
-        FASTAPI -.->|Structured JSON result| CELERY
-
-        CELERY -->|Save result and update job| PGSQL
-    end
-
-    classDef external fill:#f9f,stroke:#333,stroke-width:2px
-    classDef db fill:#bbf,stroke:#333,stroke-width:2px
-    classDef api fill:#bfb,stroke:#333,stroke-width:2px
-    classDef worker fill:#fdb,stroke:#333,stroke-width:2px
-    class EXTERNAL external
-    class PGSQL,RABBITMQ db
-    class FASTAPI,DJANGO api
-    class CELERY worker
+### 2. Configure Environment Variables
+Copy the example environment file and fill in your own credentials (never commit `backend/.env`):
+```bash
+cp backend/.env.example backend/.env
 ```
 
-```mermaid
-graph TD
-    subgraph "Company Enrichment Workflow"
-        direction TB
-        REACT[React] -->|HTTPS / REST| DJANGO[Django]
-        REACT -->|Poll job status| DJANGO
-        DJANGO -.->|Return Job ID & status JSON| REACT
+Required / optional variables in `backend/.env`:
+- `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `DB_HOST`, `DB_PORT` — PostgreSQL connection
+- `SECRET_KEY` — Django secret key
+- `CELERY_BROKER_URL` — RabbitMQ AMQP URL (`amqp://smashup:smashup@localhost:5672/smashup`)
+- `LOGO_DEV_PUBLISHABLE_KEY` — **Logo.dev Publishable Key (`pk_...`)** for Layer 1 logo resolution
+- `BRANDFETCH_CLIENT_ID` — *(Optional)* Brandfetch Client ID for Layer 4 alternative logo fallback
+- `FASTAPI_ENRICHMENT_URL` — *(Optional)* FastAPI AI enrichment service endpoint
 
-        DJANGO -->|ORM queries| PGSQL[(PostgreSQL)]
-        PGSQL -.->|Query results| DJANGO
-
-        DJANGO -->|Enqueue task| RABBITMQ[(RabbitMQ)]
-        RABBITMQ -->|Deliver task| CELERY[Celery Worker]
-
-        CELERY -->|Internal HTTP request| FASTAPI[FastAPI]
-        FASTAPI -->|Research / API calls| EXTERNAL[External services]
-        EXTERNAL -.->|Raw data & LLM output| FASTAPI
-        FASTAPI -.->|Structured JSON result| CELERY
-
-        CELERY -->|Save result and update job| PGSQL
-    end
-
-    classDef external fill:#f9f,stroke:#333,stroke-width:2px
-    classDef db fill:#bbf,stroke:#333,stroke-width:2px
-    classDef api fill:#bfb,stroke:#333,stroke-width:2px
-    classDef worker fill:#fdb,stroke:#333,stroke-width:2px
-    class EXTERNAL external
-    class PGSQL,RABBITMQ db
-    class FASTAPI,DJANGO api
-    class CELERY worker
+### 3. Run Backend Migrations, Server, and Worker
+```bash
+cd backend
+.venv/bin/python manage.py migrate
+.venv/bin/python manage.py runserver
+```
+In another terminal (for async Celery jobs):
+```bash
+cd backend
+.venv/bin/celery -A config worker -l info
 ```
 
-```mermaid
-erDiagram
-    USER ||--o{ ENRICHMENT_JOB : "creates"
-    COMPANY ||--o{ ENRICHMENT_JOB : "tracked_by"
-    COMPANY ||--o{ COMPANY_SOURCE : "evidenced_by"
-
-    USER {
-        int id PK
-        string email
-        string password
-        datetime created_at
-    }
-
-    COMPANY {
-        int id PK
-        string name
-        string website
-        string industry
-        string location
-        int employee_count
-        json tech_stack
-        string hiring_status
-        datetime enriched_at
-    }
-
-    ENRICHMENT_JOB {
-        int id PK
-        int user_id FK
-        int company_id FK "nullable"
-        string status
-        string task_id
-        string error_message
-        datetime created_at
-        datetime completed_at
-    }
-
-    COMPANY_SOURCE {
-        int id PK
-        int company_id FK
-        string source_url
-        string source_type
-        datetime retrieved_at
-    }
+### 4. Run Frontend
+```bash
+cd frontend/smashup-frontend
+npm install
+npm run dev
+```
+Build for Django static serving:
+```bash
+npm run build
 ```
 
+---
 
+## Reliable Company Logo Resolver
 
-**Something greater is coming. Stay tuned.**
+The logo resolver lives in `backend/companies/services/logo_resolver.py` and runs independently of core company profile validation so a missing logo never fails an enrichment job.
+
+### Fallback Hierarchy
+1. **Layer 1 — `LOGO_DEV` (Primary):** Uses `https://img.logo.dev/{domain}?token={LOGO_DEV_PUBLISHABLE_KEY}&fallback=404`.
+   - *Free tier:* Logo.dev Community Plan provides 500,000 CDN requests/month ($0, no credit card; rate-limited with `429` if exceeded).
+   - *Attribution:* Exempt for student/personal non-commercial projects; commercial apps must display a visible link (`Logos provided by Logo.dev`). The UI displays a subtle attribution link when `logo_source` is `LOGO_DEV`.
+2. **Layer 2 — `OFFICIAL_WEBSITE`:** Safely fetches the verified company homepage with SSRF protections (blocks private/loopback/link-local IPs, enforces timeouts and byte limits) and inspects logo `<img>` elements, `apple-touch-icon`, `og:image`, and `<link rel="icon">`, resolving relative URLs.
+3. **Layer 3 — `FAVICON`:** Checks `/favicon.ico` on the official site, then Google's favicon service (`https://www.google.com/s2/favicons`).
+4. **Layer 4 — `ALTERNATIVE_PROVIDER` (Optional):** Brandfetch Logo CDN (1M free renders/month, no attribution required) — used only if `BRANDFETCH_CLIENT_ID` is configured.
+5. **Layer 5 — `GENERATED` (Final Fallback):** Derives uppercase initials from the company name (`Google -> G`, `Open AI -> OA`) and renders a clean avatar in React (`CompanyLogo.jsx`) with `onError` fallback.
+
+### Running Tests
+```bash
+cd backend
+.venv/bin/python manage.py test
+```

@@ -26,6 +26,7 @@ INSTALLED_APPS = [
     "django_filters",
     "corsheaders",
     "accounts",
+    "companies",
     "django_celery_beat",
 ]
 
@@ -153,3 +154,11 @@ CELERY_BROKER_CONNECTION_RETRY_ON_STARTUP = (
     os.getenv("CELERY_BROKER_CONNECTION_RETRY_ON_STARTUP", "True") == "True"
 )
 CELERY_BROKER_HEARTBEAT = int(os.getenv("CELERY_BROKER_HEARTBEAT", "30"))
+
+LOGO_DEV_PUBLISHABLE_KEY = os.getenv("LOGO_DEV_PUBLISHABLE_KEY", "").strip()
+BRANDFETCH_CLIENT_ID = os.getenv("BRANDFETCH_CLIENT_ID", "").strip()
+FASTAPI_ENRICHMENT_URL = os.getenv("FASTAPI_ENRICHMENT_URL", "").strip()
+LOGO_HTTP_TIMEOUT_SECONDS = float(os.getenv("LOGO_HTTP_TIMEOUT_SECONDS", "5.0"))
+LOGO_MAX_RETRIES = int(os.getenv("LOGO_MAX_RETRIES", "2"))
+LOGO_MAX_HTML_BYTES = int(os.getenv("LOGO_MAX_HTML_BYTES", str(512 * 1024)))
+LOGO_MAX_IMAGE_BYTES = int(os.getenv("LOGO_MAX_IMAGE_BYTES", str(2 * 1024 * 1024)))

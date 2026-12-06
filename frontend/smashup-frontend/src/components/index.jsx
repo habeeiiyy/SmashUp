@@ -1,13 +1,13 @@
 import React from 'react';
 import { NavLink, useLocation } from 'react-router-dom';
-import { LogOut, User, Home, AlertCircle, CheckCircle, Info } from 'lucide-react';
+import { LogOut, User, Building2, AlertCircle, CheckCircle, Info } from 'lucide-react';
 
 export const Navbar = ({ onLogout }) => {
   const location = useLocation();
   const [mobileMenuOpen, setMobileMenuOpen] = React.useState(false);
 
   const navItems = [
-    { name: 'Home', href: '/', icon: Home },
+    { name: 'Companies', href: '/', icon: Building2 },
     { name: 'Profile', href: '/profile', icon: User },
   ];
 
