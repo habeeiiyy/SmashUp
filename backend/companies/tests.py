@@ -7,7 +7,12 @@ from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 
 from companies.models import Company, CompanySource, EnrichmentJob, UserCompany
-from companies.services.enrichment import execute_enrichment_job
+from companies.services.enrichment import (
+    USER_PROVIDED_SOURCE_TYPE,
+    _discover_company_profile,
+    _upsert_canonical_company,
+    execute_enrichment_job,
+)
 from companies.services.logo_resolver import (
     PermanentFetchError,
     TransientFetchError,
@@ -485,3 +490,113 @@ class SharedCompanyAndSavedCompanyTests(TestCase):
                 f"/api/companies/{self.company_google.id}/refresh-logo/"
             )
         self.assertEqual(allowed.status_code, 200)
+
+
+class WebsiteProvenanceTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(username="prov_user", password="StrongPassword123!")
+
+    def test_1_and_3_company_without_website_returns_empty_and_never_guesses_dot_com(self):
+        discovered = _discover_company_profile("Blue Ocean Technologies", "")
+        self.assertEqual(discovered["website"], "")
+        self.assertEqual(discovered["domain"], "")
+        self.assertEqual(discovered["sources"], [])
+
+        job = EnrichmentJob.objects.create(
+            user=self.user,
+            input_company_name="Blue Ocean Technologies",
+            input_website="",
+        )
+        completed_job = execute_enrichment_job(job.id)
+        completed_job.refresh_from_db()
+
+        company = completed_job.company
+        self.assertIsNotNone(company)
+        self.assertEqual(company.website, "")
+        self.assertIsNone(company.domain)
+        self.assertFalse(Company.objects.filter(domain="blueoceantechnologies.com").exists())
+        self.assertEqual(company.logo_source, Company.LogoSource.GENERATED)
+        self.assertEqual(company.sources.count(), 0)
+
+    def test_2_supplied_valid_website_is_normalized_correctly(self):
+        with patch(
+            "companies.services.enrichment.validate_safe_public_url",
+            return_value="https://blueocean.io",
+        ):
+            discovered = _discover_company_profile(
+                "Blue Ocean Technologies",
+                "https://www.BlueOcean.io/about",
+            )
+
+        self.assertEqual(discovered["website"], "https://blueocean.io")
+        self.assertEqual(discovered["domain"], "blueocean.io")
+
+    def test_4_no_fabricated_official_source_is_created(self):
+        job = EnrichmentJob.objects.create(
+            user=self.user,
+            input_company_name="Blue Ocean Technologies",
+            input_website="https://www.blueocean.io/careers",
+        )
+        with (
+            patch(
+                "companies.services.enrichment.validate_safe_public_url",
+                return_value="https://blueocean.io",
+            ),
+            patch(
+                "companies.services.logo_resolver._http_fetch",
+                return_value=("https://img.logo.dev/blueocean.io", "image/png", b"PNG"),
+            ),
+        ):
+            completed_job = execute_enrichment_job(job.id)
+
+        sources = list(completed_job.company.sources.all())
+        self.assertEqual(len(sources), 1)
+        self.assertEqual(sources[0].source_url, "https://blueocean.io")
+        self.assertEqual(sources[0].source_type, USER_PROVIDED_SOURCE_TYPE)
+        self.assertFalse(
+            completed_job.company.sources.filter(source_type="OFFICIAL_WEBSITE").exists()
+        )
+
+    def test_5_existing_website_and_domain_preserved_when_incoming_values_empty(self):
+        existing = Company.objects.create(
+            name="Blue Ocean Technologies",
+            normalized_name="blue ocean technologies",
+            website="https://blueocean.io",
+            domain="blueocean.io",
+            industry="Software",
+        )
+
+        updated = _upsert_canonical_company(
+            name="Blue Ocean Technologies",
+            normalized_name="blue ocean technologies",
+            website="",
+            domain=None,
+            profile_data={},
+        )
+
+        self.assertEqual(updated.id, existing.id)
+        updated.refresh_from_db()
+        self.assertEqual(updated.website, "https://blueocean.io")
+        self.assertEqual(updated.domain, "blueocean.io")
+        self.assertEqual(updated.industry, "Software")
+
+    def test_6_invalid_or_unsafe_website_input_does_not_become_company_data(self):
+        for bad_website in (
+            "not-a-valid-url",
+            "http://127.0.0.1/admin",
+            "http://169.254.169.254/latest/meta-data/",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+        ):
+            job = EnrichmentJob.objects.create(
+                user=self.user,
+                input_company_name=f"Unsafe Test {bad_website[:10]}",
+                input_website=bad_website,
+            )
+            completed_job = execute_enrichment_job(job.id)
+            completed_job.refresh_from_db()
+            company = completed_job.company
+            self.assertIsNotNone(company)
+            self.assertEqual(company.website, "")
+            self.assertIsNone(company.domain)
+            self.assertEqual(company.sources.count(), 0)
