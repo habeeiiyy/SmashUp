@@ -6,7 +6,7 @@ from django.contrib.auth.models import User
 from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 
-from companies.models import Company, EnrichmentJob, UserCompany
+from companies.models import Company, CompanySource, EnrichmentJob, UserCompany
 from companies.services.enrichment import execute_enrichment_job
 from companies.services.logo_resolver import (
     PermanentFetchError,
@@ -273,3 +273,215 @@ class CompanyEnrichmentAPITests(TestCase):
         poll_resp = self.client.get(f"/api/companies/jobs/{job_id}/")
         self.assertEqual(poll_resp.status_code, 200)
         self.assertEqual(poll_resp.data["company"]["domain"], "stripe.com")
+        self.assertTrue(
+            UserCompany.objects.filter(
+                user=self.user,
+                company_id=resp.data["company"]["id"],
+            ).exists()
+        )
+
+    def test_enrichment_reuses_canonical_company_for_multiple_users(self):
+        other_user = User.objects.create_user(username="other", password="StrongPassword123!")
+        existing = Company.objects.create(
+            name="Stripe",
+            normalized_name="stripe",
+            website="https://stripe.com",
+            domain="stripe.com",
+            industry="Fintech",
+            description="Payments infrastructure",
+        )
+        job = EnrichmentJob.objects.create(
+            user=other_user,
+            input_company_name="Stripe",
+            input_website="https://stripe.com",
+        )
+
+        with (
+            patch("companies.services.enrichment.validate_safe_public_url", return_value="https://stripe.com"),
+            patch(
+                "companies.services.logo_resolver._http_fetch",
+                return_value=("https://img.logo.dev/stripe.com", "image/png", b"PNG"),
+            ),
+        ):
+            completed_job = execute_enrichment_job(job.id)
+
+        completed_job.refresh_from_db()
+        self.assertEqual(Company.objects.filter(domain="stripe.com").count(), 1)
+        self.assertEqual(completed_job.company_id, existing.id)
+        existing.refresh_from_db()
+        # Populated intelligence fields are preserved when fallback enrichment lacks them.
+        self.assertEqual(existing.industry, "Fintech")
+        self.assertEqual(existing.description, "Payments infrastructure")
+        self.assertTrue(UserCompany.objects.filter(user=other_user, company=existing).exists())
+
+    def test_enrichment_marks_failed_when_db_write_fails(self):
+        job = EnrichmentJob.objects.create(
+            user=self.user,
+            input_company_name="BrokenWrite",
+            input_website="https://brokenwrite.com",
+        )
+        with (
+            patch("companies.services.enrichment.validate_safe_public_url", return_value="https://brokenwrite.com"),
+            patch(
+                "companies.services.enrichment.UserCompany.objects.get_or_create",
+                side_effect=RuntimeError("Simulated DB failure"),
+            ),
+        ):
+            failed_job = execute_enrichment_job(job.id)
+
+        failed_job.refresh_from_db()
+        self.assertEqual(failed_job.status, EnrichmentJob.Status.FAILED)
+        self.assertIsNone(failed_job.company)
+        self.assertFalse(Company.objects.filter(domain="brokenwrite.com").exists())
+
+
+class SharedCompanyAndSavedCompanyTests(TestCase):
+    def setUp(self):
+        self.user_a = User.objects.create_user(username="user_a", password="StrongPassword123!")
+        self.user_b = User.objects.create_user(username="user_b", password="StrongPassword123!")
+        self.admin_user = User.objects.create_user(
+            username="admin_user",
+            password="StrongPassword123!",
+            is_staff=True,
+        )
+
+        self.company_google = Company.objects.create(
+            name="Google",
+            normalized_name="google",
+            website="https://google.com",
+            domain="google.com",
+            industry="Technology",
+        )
+        self.company_openai = Company.objects.create(
+            name="OpenAI",
+            normalized_name="openai",
+            website="https://openai.com",
+            domain="openai.com",
+            industry="AI",
+        )
+        CompanySource.objects.create(
+            company=self.company_google,
+            source_url="https://google.com",
+            source_type="OFFICIAL_WEBSITE",
+        )
+
+        self.anon_client = APIClient()
+        self.client_a = APIClient()
+        self.client_a.force_authenticate(user=self.user_a)
+        self.client_b = APIClient()
+        self.client_b.force_authenticate(user=self.user_b)
+        self.admin_client = APIClient()
+        self.admin_client.force_authenticate(user=self.admin_user)
+
+    def test_unauthenticated_users_cannot_access_protected_endpoints(self):
+        endpoints = [
+            ("get", "/api/companies/"),
+            ("get", "/api/companies/saved/"),
+            ("get", f"/api/companies/{self.company_google.id}/"),
+            ("post", f"/api/companies/{self.company_google.id}/save/"),
+            ("delete", f"/api/companies/{self.company_google.id}/unsave/"),
+            ("post", "/api/companies/enrich/"),
+            ("get", "/api/companies/jobs/1/"),
+            ("post", f"/api/companies/{self.company_google.id}/refresh-logo/"),
+        ]
+        for method, path in endpoints:
+            resp = getattr(self.anon_client, method)(path)
+            self.assertEqual(resp.status_code, 401, f"Expected 401 for {method.upper()} {path}")
+
+    def test_authenticated_users_access_shared_directory_and_unsaved_detail(self):
+        list_resp = self.client_a.get("/api/companies/")
+        self.assertEqual(list_resp.status_code, 200)
+        names = {item["name"] for item in list_resp.data}
+        self.assertEqual(names, {"Google", "OpenAI"})
+
+        detail_resp = self.client_b.get(f"/api/companies/{self.company_google.id}/")
+        self.assertEqual(detail_resp.status_code, 200)
+        self.assertEqual(detail_resp.data["name"], "Google")
+        self.assertEqual(len(detail_resp.data["sources"]), 1)
+
+    def test_save_company_prevents_duplicates_and_allows_independent_users(self):
+        # User A saves Google
+        save_a1 = self.client_a.post(f"/api/companies/{self.company_google.id}/save/")
+        self.assertEqual(save_a1.status_code, 201)
+        self.assertTrue(save_a1.data["saved"])
+        self.assertTrue(save_a1.data["created"])
+
+        # Duplicate save by User A does not create duplicate row
+        save_a2 = self.client_a.post(f"/api/companies/{self.company_google.id}/save/")
+        self.assertEqual(save_a2.status_code, 200)
+        self.assertTrue(save_a2.data["saved"])
+        self.assertFalse(save_a2.data["created"])
+        self.assertEqual(
+            UserCompany.objects.filter(user=self.user_a, company=self.company_google).count(),
+            1,
+        )
+
+        # User B independently saves the same company
+        save_b = self.client_b.post(f"/api/companies/{self.company_google.id}/save/")
+        self.assertEqual(save_b.status_code, 201)
+        self.assertTrue(save_b.data["created"])
+        self.assertEqual(Company.objects.filter(domain="google.com").count(), 1)
+        self.assertEqual(UserCompany.objects.filter(company=self.company_google).count(), 2)
+
+    def test_saved_companies_are_strictly_isolated_per_user(self):
+        UserCompany.objects.create(user=self.user_a, company=self.company_google)
+        UserCompany.objects.create(user=self.user_b, company=self.company_openai)
+
+        saved_a = self.client_a.get("/api/companies/saved/")
+        self.assertEqual(saved_a.status_code, 200)
+        self.assertEqual([c["name"] for c in saved_a.data], ["Google"])
+        self.assertEqual(len(saved_a.data[0]["sources"]), 1)
+
+        saved_b = self.client_b.get("/api/companies/saved/")
+        self.assertEqual(saved_b.status_code, 200)
+        self.assertEqual([c["name"] for c in saved_b.data], ["OpenAI"])
+
+    def test_unsave_removes_only_current_user_link_and_preserves_company(self):
+        UserCompany.objects.create(user=self.user_a, company=self.company_google)
+        UserCompany.objects.create(user=self.user_b, company=self.company_google)
+
+        unsave_a = self.client_a.delete(f"/api/companies/{self.company_google.id}/unsave/")
+        self.assertEqual(unsave_a.status_code, 200)
+        self.assertFalse(unsave_a.data["saved"])
+        self.assertTrue(unsave_a.data["removed"])
+
+        # Shared Company still exists, and User B's bookmark is untouched
+        self.assertTrue(Company.objects.filter(pk=self.company_google.id).exists())
+        self.assertFalse(UserCompany.objects.filter(user=self.user_a, company=self.company_google).exists())
+        self.assertTrue(UserCompany.objects.filter(user=self.user_b, company=self.company_google).exists())
+
+        # Graceful response when unsaving a company that is not saved
+        unsave_again = self.client_a.delete(f"/api/companies/{self.company_google.id}/unsave/")
+        self.assertEqual(unsave_again.status_code, 200)
+        self.assertFalse(unsave_again.data["saved"])
+        self.assertFalse(unsave_again.data["removed"])
+
+    def test_user_cannot_access_another_users_enrichment_job(self):
+        job_b = EnrichmentJob.objects.create(
+            user=self.user_b,
+            input_company_name="OpenAI",
+            company=self.company_openai,
+        )
+        resp_a = self.client_a.get(f"/api/companies/jobs/{job_b.id}/")
+        self.assertEqual(resp_a.status_code, 404)
+
+        resp_b = self.client_b.get(f"/api/companies/jobs/{job_b.id}/")
+        self.assertEqual(resp_b.status_code, 200)
+
+    def test_nonexistent_company_returns_404(self):
+        self.assertEqual(self.client_a.get("/api/companies/999999/").status_code, 404)
+        self.assertEqual(self.client_a.post("/api/companies/999999/save/").status_code, 404)
+        self.assertEqual(self.client_a.delete("/api/companies/999999/unsave/").status_code, 404)
+
+    def test_refresh_logo_restricted_to_admin_users(self):
+        forbidden = self.client_a.post(f"/api/companies/{self.company_google.id}/refresh-logo/")
+        self.assertEqual(forbidden.status_code, 403)
+
+        with patch(
+            "companies.services.logo_resolver._http_fetch",
+            return_value=("https://img.logo.dev/google.com", "image/png", b"PNG"),
+        ):
+            allowed = self.admin_client.post(
+                f"/api/companies/{self.company_google.id}/refresh-logo/"
+            )
+        self.assertEqual(allowed.status_code, 200)

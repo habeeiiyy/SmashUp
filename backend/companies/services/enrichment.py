@@ -100,6 +100,55 @@ def _compute_missing_sections(company: Company) -> list[str]:
     return missing
 
 
+def _upsert_canonical_company(
+    *,
+    name: str,
+    normalized_name: str,
+    website: str,
+    domain: str | None,
+    profile_data: dict,
+) -> Company:
+    """Create or reuse canonical Company without overwriting populated fields with blanks."""
+    now = timezone.now()
+    if domain:
+        existing = Company.objects.filter(domain=domain).first()
+    else:
+        existing = Company.objects.filter(normalized_name=normalized_name).first()
+
+    if existing is None:
+        return Company.objects.create(
+            name=name,
+            normalized_name=normalized_name,
+            website=website or (f"https://{domain}" if domain else ""),
+            domain=domain,
+            industry=profile_data.get("industry", ""),
+            location=profile_data.get("location", ""),
+            employee_count=profile_data.get("employee_count"),
+            tech_stack=profile_data.get("tech_stack") or [],
+            hiring_status=profile_data.get("hiring_status", ""),
+            description=profile_data.get("description", ""),
+            enriched_at=now,
+        )
+
+    existing.name = name
+    existing.normalized_name = normalized_name
+    if website:
+        existing.website = website
+    elif domain and not existing.website:
+        existing.website = f"https://{domain}"
+    for field in ("industry", "location", "hiring_status", "description"):
+        val = profile_data.get(field)
+        if val:
+            setattr(existing, field, val)
+    if profile_data.get("employee_count") is not None:
+        existing.employee_count = profile_data["employee_count"]
+    if profile_data.get("tech_stack"):
+        existing.tech_stack = profile_data["tech_stack"]
+    existing.enriched_at = now
+    existing.save()
+    return existing
+
+
 def execute_enrichment_job(job_id: int) -> EnrichmentJob:
     """Run company enrichment pipeline for an EnrichmentJob without failing on logo errors."""
     job = EnrichmentJob.objects.get(pk=job_id)
@@ -122,43 +171,13 @@ def execute_enrichment_job(job_id: int) -> EnrichmentJob:
         normalized_name = normalize_company_name(name)
 
         with transaction.atomic():
-            if domain:
-                company, _ = Company.objects.update_or_create(
-                    domain=domain,
-                    defaults={
-                        "name": name,
-                        "normalized_name": normalized_name,
-                        "website": website or f"https://{domain}",
-                        "industry": profile_data.get("industry", ""),
-                        "location": profile_data.get("location", ""),
-                        "employee_count": profile_data.get("employee_count"),
-                        "tech_stack": profile_data.get("tech_stack") or [],
-                        "hiring_status": profile_data.get("hiring_status", ""),
-                        "description": profile_data.get("description", ""),
-                        "enriched_at": timezone.now(),
-                    },
-                )
-            else:
-                company = Company.objects.filter(normalized_name=normalized_name).first()
-                if company is None:
-                    company = Company.objects.create(
-                        name=name,
-                        normalized_name=normalized_name,
-                        website="",
-                        domain=None,
-                        industry=profile_data.get("industry", ""),
-                        location=profile_data.get("location", ""),
-                        employee_count=profile_data.get("employee_count"),
-                        tech_stack=profile_data.get("tech_stack") or [],
-                        hiring_status=profile_data.get("hiring_status", ""),
-                        description=profile_data.get("description", ""),
-                        enriched_at=timezone.now(),
-                    )
-                else:
-                    company.name = name
-                    company.enriched_at = timezone.now()
-                    company.save()
-
+            company = _upsert_canonical_company(
+                name=name,
+                normalized_name=normalized_name,
+                website=website,
+                domain=domain,
+                profile_data=profile_data,
+            )
             UserCompany.objects.get_or_create(user=job.user, company=company)
 
             for source in profile_data.get("sources") or []:
@@ -171,6 +190,9 @@ def execute_enrichment_job(job_id: int) -> EnrichmentJob:
                         source_type=source.get("source_type", "OFFICIAL_WEBSITE"),
                     )
 
+            job.company = company
+            job.save(update_fields=["company"])
+
         # Logo resolution is strictly independent: errors here must never fail the enrichment job.
         try:
             update_company_logo(company)
@@ -180,7 +202,6 @@ def execute_enrichment_job(job_id: int) -> EnrichmentJob:
             print(msg)
 
         missing = _compute_missing_sections(company)
-        job.company = company
         job.missing_sections = missing
         job.status = (
             EnrichmentJob.Status.COMPLETED_PARTIAL
@@ -188,7 +209,7 @@ def execute_enrichment_job(job_id: int) -> EnrichmentJob:
             else EnrichmentJob.Status.COMPLETED
         )
         job.completed_at = timezone.now()
-        job.save(update_fields=["company", "missing_sections", "status", "completed_at"])
+        job.save(update_fields=["missing_sections", "status", "completed_at"])
         return job
 
     except Exception as exc:
