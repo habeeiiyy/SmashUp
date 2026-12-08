@@ -8,7 +8,7 @@ from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 
-from companies.models import Company, CompanySource, EnrichmentJob
+from companies.models import Company, CompanySource, EnrichmentJob, UserCompany
 from companies.services.logo_resolver import (
     normalize_verified_domain,
     update_company_logo,
@@ -158,6 +158,8 @@ def execute_enrichment_job(job_id: int) -> EnrichmentJob:
                     company.name = name
                     company.enriched_at = timezone.now()
                     company.save()
+
+            UserCompany.objects.get_or_create(user=job.user, company=company)
 
             for source in profile_data.get("sources") or []:
                 source_url = source.get("source_url")

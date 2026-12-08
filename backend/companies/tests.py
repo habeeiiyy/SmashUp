@@ -6,7 +6,7 @@ from django.contrib.auth.models import User
 from django.test import TestCase, override_settings
 from rest_framework.test import APIClient
 
-from companies.models import Company, EnrichmentJob
+from companies.models import Company, EnrichmentJob, UserCompany
 from companies.services.enrichment import execute_enrichment_job
 from companies.services.logo_resolver import (
     PermanentFetchError,
@@ -216,6 +216,9 @@ class LogoResolverTests(TestCase):
         )
         self.assertIsNotNone(completed_job.company)
         self.assertEqual(completed_job.company.name, "Resilient Corp")
+        self.assertTrue(
+            UserCompany.objects.filter(user=user, company=completed_job.company).exists()
+        )
 
     def test_ssrf_blocks_private_and_non_http_urls(self):
         for bad_url in (

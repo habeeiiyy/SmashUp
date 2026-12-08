@@ -58,14 +58,18 @@ def enrichment_job_detail_api(request, job_id: int):
 @api_view(["GET"])
 @permission_classes([IsAuthenticated])
 def company_list_api(request):
-    companies = Company.objects.prefetch_related("sources").all()
+    companies = Company.objects.filter(
+        saved_by_users__user=request.user
+    ).prefetch_related("sources").distinct()
     return Response(CompanySerializer(companies, many=True).data)
 
 
 @api_view(["GET"])
 @permission_classes([IsAuthenticated])
 def company_detail_api(request, company_id: int):
-    company = get_object_or_404(Company.objects.prefetch_related("sources"), pk=company_id)
+    company = get_object_or_404(Company.objects.filter(
+        saved_by_users__user=request.user
+    ).prefetch_related("sources"),pk=company_id)
     return Response(CompanySerializer(company).data)
 
 

@@ -13,11 +13,13 @@ SmashUp is evolving into an AI-powered Company Intelligence Platform built with 
 
 ## Local Setup
 
-### 1. Start RabbitMQ (Celery Broker)
+### 1. RabbitMQ (Optional for local async Celery worker)
+If you want background Celery workers locally without Docker, install and start RabbitMQ directly on your machine (or skip this step for now — `/api/companies/enrich/` falls back to running inline when RabbitMQ is offline):
 ```bash
-docker compose up -d
+sudo apt install rabbitmq-server
+sudo systemctl start rabbitmq-server
 ```
-RabbitMQ Management UI runs at `http://localhost:15672`.
+Default local RabbitMQ URL is `amqp://guest:guest@localhost:5672//` (or configure your custom user/vhost in `backend/.env`).
 
 ### 2. Configure Environment Variables
 Copy the example environment file and fill in your own credentials (never commit `backend/.env`):
