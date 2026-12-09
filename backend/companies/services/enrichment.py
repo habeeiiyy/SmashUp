@@ -1,7 +1,8 @@
 import json
 import logging
 import re
-from urllib.error import URLError
+import socket
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from django.conf import settings
@@ -19,6 +20,16 @@ logger = logging.getLogger(__name__)
 
 USER_PROVIDED_SOURCE_TYPE = "USER_PROVIDED"
 UNVERIFIED_SOURCE_TYPE = "UNVERIFIED"
+RETRYABLE_HTTP_STATUS_CODES = {502, 503, 504}
+PERMANENT_HTTP_STATUS_CODES = {400, 401, 403, 404, 422}
+
+
+class RetryableEnrichmentError(Exception):
+    """Temporary error (network, timeout, 502/503/504) that Celery should retry."""
+
+
+class PermanentEnrichmentError(ValueError):
+    """Non-retryable error (bad input, 400/401, invalid payload) that should fail immediately."""
 
 
 def normalize_company_name(name: str) -> str:
@@ -51,10 +62,14 @@ def _normalize_input_website(input_website: str) -> tuple[str, str]:
 
 
 def _fetch_from_fastapi(company_name: str, website: str) -> dict | None:
-    """Optionally call external FastAPI AI enrichment microservice if configured."""
+    """
+    Call external FastAPI AI enrichment microservice when FASTAPI_ENRICHMENT_URL is set.
+    Preserves local fallback (returns None) only when FastAPI is not configured.
+    """
     fastapi_url = getattr(settings, "FASTAPI_ENRICHMENT_URL", "").strip()
     if not fastapi_url:
         return None
+
     endpoint = f"{fastapi_url.rstrip('/')}/enrich"
     payload = json.dumps({"company_name": company_name, "website": website}).encode("utf-8")
     req = Request(
@@ -63,19 +78,57 @@ def _fetch_from_fastapi(company_name: str, website: str) -> dict | None:
         headers={"Content-Type": "application/json"},
         method="POST",
     )
+
     try:
         with urlopen(req, timeout=15) as resp:
-            if resp.status == 200:
-                return json.loads(resp.read().decode("utf-8"))
-    except (URLError, TimeoutError, json.JSONDecodeError) as exc:
-        logger.warning("[Enrichment] FastAPI service unavailable (%s); using local fallback.", exc)
-    return None
+            status_code = getattr(resp, "status", resp.getcode())
+            if status_code in RETRYABLE_HTTP_STATUS_CODES:
+                raise RetryableEnrichmentError(
+                    f"FastAPI temporary HTTP {status_code} response."
+                )
+            if status_code in PERMANENT_HTTP_STATUS_CODES:
+                raise PermanentEnrichmentError(
+                    f"FastAPI permanent HTTP {status_code} response."
+                )
+            if status_code != 200:
+                raise PermanentEnrichmentError(
+                    f"FastAPI unexpected HTTP {status_code} response."
+                )
+            raw_body = resp.read().decode("utf-8")
+    except HTTPError as exc:
+        if exc.code in RETRYABLE_HTTP_STATUS_CODES or exc.code >= 500:
+            raise RetryableEnrichmentError(
+                f"FastAPI temporary HTTP {exc.code} error."
+            ) from exc
+        raise PermanentEnrichmentError(
+            f"FastAPI permanent HTTP {exc.code} error."
+        ) from exc
+    except (TimeoutError, socket.timeout) as exc:
+        raise RetryableEnrichmentError(f"FastAPI request timed out: {exc}") from exc
+    except URLError as exc:
+        raise RetryableEnrichmentError(
+            f"FastAPI connection error: {exc.reason}"
+        ) from exc
+    except ValueError as exc:
+        raise PermanentEnrichmentError(
+            f"Invalid FastAPI request configuration: {exc}"
+        ) from exc
+
+    try:
+        data = json.loads(raw_body)
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise PermanentEnrichmentError(f"FastAPI returned invalid JSON: {exc}") from exc
+
+    if not isinstance(data, dict) or not (data.get("name") or "").strip():
+        raise PermanentEnrichmentError("FastAPI returned unusable company data.")
+
+    return data
 
 
 def _discover_company_profile(company_name: str, input_website: str = "") -> dict:
     """Discover company metadata from FastAPI or validate an explicit user-provided website."""
     remote_data = _fetch_from_fastapi(company_name, input_website)
-    if isinstance(remote_data, dict) and remote_data.get("name"):
+    if remote_data is not None:
         return remote_data
 
     website, domain = _normalize_input_website(input_website)
@@ -166,7 +219,7 @@ def _upsert_canonical_company(
 
 
 def _create_company_sources(company: Company, job: EnrichmentJob, sources: list) -> None:
-    """Persist validated CompanySource records without inventing URLs or verification claims."""
+    """Persist validated CompanySource records idempotently without duplicate rows."""
     for source in sources:
         if not isinstance(source, dict):
             continue
@@ -179,30 +232,43 @@ def _create_company_sources(company: Company, job: EnrichmentJob, sources: list)
             logger.warning("[Enrichment] Skipping unsafe source URL '%s': %s", raw_url, exc)
             continue
         source_type = (source.get("source_type") or UNVERIFIED_SOURCE_TYPE).strip() or UNVERIFIED_SOURCE_TYPE
-        CompanySource.objects.create(
+        obj, created = CompanySource.objects.get_or_create(
             company=company,
-            job=job,
             source_url=safe_url,
-            source_type=source_type,
+            defaults={
+                "job": job,
+                "source_type": source_type,
+            },
         )
+        if not created and obj.source_type != "OFFICIAL_WEBSITE" and source_type == "OFFICIAL_WEBSITE":
+            obj.source_type = source_type
+            obj.job = job
+            obj.save(update_fields=["source_type", "job"])
 
 
 def execute_enrichment_job(job_id: int) -> EnrichmentJob:
-    """Run company enrichment pipeline for an EnrichmentJob without failing on logo errors."""
+    """
+    Run company enrichment pipeline for an EnrichmentJob.
+    Propagates RetryableEnrichmentError so Celery can retry; records permanent failures.
+    """
     job = EnrichmentJob.objects.get(pk=job_id)
     job.status = EnrichmentJob.Status.RUNNING
     job.started_at = timezone.now()
+    job.completed_at = None
     job.error_message = None
-    job.save(update_fields=["status", "started_at", "error_message"])
+    job.save(update_fields=["status", "started_at", "completed_at", "error_message"])
 
     try:
+        if not (job.input_company_name or "").strip():
+            raise PermanentEnrichmentError("Minimum viable company name is missing.")
+
         profile_data = _discover_company_profile(
             job.input_company_name,
             job.input_website,
         )
         name = (profile_data.get("name") or job.input_company_name).strip()
         if not name:
-            raise ValueError("Minimum viable company name is missing.")
+            raise PermanentEnrichmentError("Minimum viable company name is missing.")
 
         raw_website = (profile_data.get("website") or "").strip()
         website, normalized_domain = _normalize_input_website(
@@ -243,8 +309,10 @@ def execute_enrichment_job(job_id: int) -> EnrichmentJob:
         job.save(update_fields=["missing_sections", "status", "completed_at"])
         return job
 
+    except RetryableEnrichmentError:
+        raise
     except Exception as exc:
-        msg = f"[Enrichment] Job {job.id} failed for '{job.input_company_name}': {exc}"
+        msg = f"[Enrichment] Job {job.id} failed permanently for '{job.input_company_name}': {exc}"
         logger.exception(msg)
         print(msg)
         job.status = EnrichmentJob.Status.FAILED

@@ -1,6 +1,7 @@
 import logging
 
 from django.shortcuts import get_object_or_404
+from django.utils import timezone
 from rest_framework import status
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import IsAdminUser, IsAuthenticated
@@ -12,7 +13,10 @@ from companies.serializers import (
     EnrichmentJobSerializer,
     EnrichmentRequestSerializer,
 )
-from companies.services.enrichment import execute_enrichment_job
+from companies.services.enrichment import (
+    RetryableEnrichmentError,
+    execute_enrichment_job,
+)
 from companies.services.logo_resolver import update_company_logo
 from companies.tasks import run_company_enrichment_task
 
@@ -43,7 +47,13 @@ def enrich_company_api(request):
             job.id,
         )
         print(f"[EnrichmentAPI] Celery broker unavailable ({exc}); running job {job.id} inline.")
-        job = execute_enrichment_job(job.id)
+        try:
+            job = execute_enrichment_job(job.id)
+        except RetryableEnrichmentError as retry_exc:
+            job.status = EnrichmentJob.Status.FAILED
+            job.error_message = str(retry_exc)
+            job.completed_at = timezone.now()
+            job.save(update_fields=["status", "error_message", "completed_at"])
 
     return Response(EnrichmentJobSerializer(job).data, status=status.HTTP_202_ACCEPTED)
 

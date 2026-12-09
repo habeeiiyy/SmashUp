@@ -1,18 +1,24 @@
-from io import StringIO
-from unittest.mock import patch
-from urllib.error import HTTPError
+from io import BytesIO
+import json
+from unittest.mock import MagicMock, patch
+from urllib.error import HTTPError, URLError
 
+from celery.exceptions import Retry
 from django.contrib.auth.models import User
 from django.test import TestCase, override_settings
+from django.utils import timezone
 from rest_framework.test import APIClient
 
 from companies.models import Company, CompanySource, EnrichmentJob, UserCompany
 from companies.services.enrichment import (
     USER_PROVIDED_SOURCE_TYPE,
+    PermanentEnrichmentError,
+    RetryableEnrichmentError,
     _discover_company_profile,
     _upsert_canonical_company,
     execute_enrichment_job,
 )
+from companies.tasks import run_company_enrichment_task
 from companies.services.logo_resolver import (
     PermanentFetchError,
     TransientFetchError,
@@ -600,3 +606,313 @@ class WebsiteProvenanceTests(TestCase):
             self.assertEqual(company.website, "")
             self.assertIsNone(company.domain)
             self.assertEqual(company.sources.count(), 0)
+
+
+class _FakeHTTPResponse:
+    def __init__(self, payload: dict, status_code: int = 200):
+        self._body = json.dumps(payload).encode("utf-8")
+        self.status = status_code
+
+    def read(self) -> bytes:
+        return self._body
+
+    def getcode(self) -> int:
+        return self.status
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+
+@override_settings(
+    FASTAPI_ENRICHMENT_URL="http://fastapi.test:8001",
+    LOGO_DEV_PUBLISHABLE_KEY="pk_test_dummy",
+    BRANDFETCH_CLIENT_ID="",
+)
+class CeleryRetryAndIdempotencyTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(username="celery_user", password="StrongPassword123!")
+
+    def _valid_fastapi_payload(self, name="Stripe", domain="stripe.com"):
+        return {
+            "name": name,
+            "website": f"https://{domain}",
+            "domain": domain,
+            "industry": "Fintech",
+            "location": "San Francisco, CA",
+            "employee_count": 8000,
+            "tech_stack": ["Python", "Go"],
+            "hiring_status": "HIRING",
+            "description": "Global payments infrastructure",
+            "sources": [
+                {"source_url": f"https://{domain}", "source_type": "OFFICIAL_WEBSITE"},
+            ],
+        }
+
+    def test_1_temporary_fastapi_timeout_triggers_celery_retry_and_pending_state(self):
+        job = EnrichmentJob.objects.create(
+            user=self.user,
+            input_company_name="Stripe",
+            input_website="https://stripe.com",
+            completed_at=timezone.now(),
+        )
+
+        with (
+            patch("companies.services.enrichment.urlopen", side_effect=TimeoutError("FastAPI timed out")),
+            patch.object(
+                run_company_enrichment_task,
+                "retry",
+                side_effect=Retry("Retry scheduled"),
+            ) as mock_retry,
+        ):
+            with self.assertRaises(Retry):
+                run_company_enrichment_task.apply(args=[job.id], throw=True)
+
+        mock_retry.assert_called_once()
+        self.assertEqual(mock_retry.call_args.kwargs["countdown"], 30)
+        self.assertIsInstance(mock_retry.call_args.kwargs["exc"], RetryableEnrichmentError)
+
+        job.refresh_from_db()
+        self.assertEqual(job.status, EnrichmentJob.Status.PENDING)
+        self.assertEqual(job.retry_count, 1)
+        self.assertIsNone(job.completed_at)
+        self.assertIn("timed out", job.error_message)
+
+    def test_2_temporary_http_503_triggers_retry(self):
+        job = EnrichmentJob.objects.create(
+            user=self.user,
+            input_company_name="Stripe",
+            input_website="https://stripe.com",
+        )
+        err_503 = HTTPError(
+            url="http://fastapi.test:8001/enrich",
+            code=503,
+            msg="Service Unavailable",
+            hdrs=None,
+            fp=BytesIO(b"unavailable"),
+        )
+
+        with (
+            patch("companies.services.enrichment.urlopen", side_effect=err_503),
+            patch.object(
+                run_company_enrichment_task,
+                "retry",
+                side_effect=Retry("Retry 503"),
+            ) as mock_retry,
+        ):
+            with self.assertRaises(Retry):
+                run_company_enrichment_task.apply(args=[job.id], throw=True)
+
+        mock_retry.assert_called_once()
+        job.refresh_from_db()
+        self.assertEqual(job.status, EnrichmentJob.Status.PENDING)
+        self.assertEqual(job.retry_count, 1)
+        self.assertIn("503", job.error_message)
+
+    def test_3_and_6_successful_retry_completes_job_and_records_retry_count(self):
+        job = EnrichmentJob.objects.create(
+            user=self.user,
+            input_company_name="Stripe",
+            input_website="https://stripe.com",
+        )
+        attempts = {"count": 0}
+
+        def fake_urlopen(req, timeout=15):
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                raise URLError("Temporary connection refused")
+            return _FakeHTTPResponse(self._valid_fastapi_payload())
+
+        with (
+            patch("companies.services.enrichment.urlopen", side_effect=fake_urlopen),
+            patch("companies.services.enrichment.validate_safe_public_url", return_value="https://stripe.com"),
+            patch(
+                "companies.services.logo_resolver._http_fetch",
+                return_value=("https://img.logo.dev/stripe.com", "image/png", b"PNG"),
+            ),
+        ):
+            result = run_company_enrichment_task.apply(args=[job.id])
+
+        self.assertEqual(attempts["count"], 2)
+        self.assertEqual(result.result["status"], EnrichmentJob.Status.COMPLETED)
+
+        job.refresh_from_db()
+        self.assertEqual(job.status, EnrichmentJob.Status.COMPLETED)
+        self.assertEqual(job.retry_count, 1)
+        self.assertIsNotNone(job.completed_at)
+        self.assertIsNone(job.error_message)
+        self.assertEqual(job.company.industry, "Fintech")
+
+    def test_4_exhausting_two_retries_marks_job_failed(self):
+        job = EnrichmentJob.objects.create(
+            user=self.user,
+            input_company_name="Stripe",
+            input_website="https://stripe.com",
+        )
+        attempts = {"count": 0}
+
+        def always_502(req, timeout=15):
+            attempts["count"] += 1
+            raise HTTPError(
+                url="http://fastapi.test:8001/enrich",
+                code=502,
+                msg="Bad Gateway",
+                hdrs=None,
+                fp=BytesIO(b"bad gateway"),
+            )
+
+        with patch("companies.services.enrichment.urlopen", side_effect=always_502):
+            result = run_company_enrichment_task.apply(args=[job.id])
+
+        # Original execution + 2 retries = 3 total attempts
+        self.assertEqual(attempts["count"], 3)
+        self.assertEqual(result.result["status"], EnrichmentJob.Status.FAILED)
+
+        job.refresh_from_db()
+        self.assertEqual(job.status, EnrichmentJob.Status.FAILED)
+        self.assertEqual(job.retry_count, 2)
+        self.assertIsNotNone(job.completed_at)
+        self.assertIn("502", job.error_message)
+
+    def test_5_permanent_errors_do_not_trigger_retries(self):
+        for idx, effect in enumerate(
+            [
+                HTTPError("http://fastapi.test:8001/enrich", 400, "Bad Request", None, BytesIO(b"bad")),
+                HTTPError("http://fastapi.test:8001/enrich", 401, "Unauthorized", None, BytesIO(b"unauth")),
+                MagicMock(
+                    __enter__=lambda s: MagicMock(status=200, read=lambda: b"not-json"),
+                    __exit__=lambda *a: False,
+                ),
+            ]
+        ):
+            job = EnrichmentJob.objects.create(
+                user=self.user,
+                input_company_name=f"PermCo{idx}",
+                input_website="",
+            )
+            calls = {"count": 0}
+
+            def fake_urlopen(req, timeout=15, _effect=effect):
+                calls["count"] += 1
+                if isinstance(_effect, Exception):
+                    raise _effect
+                return _effect
+
+            with (
+                patch("companies.services.enrichment.urlopen", side_effect=fake_urlopen),
+                patch.object(run_company_enrichment_task, "retry") as mock_retry,
+            ):
+                result = run_company_enrichment_task.apply(args=[job.id])
+
+            self.assertEqual(calls["count"], 1)
+            mock_retry.assert_not_called()
+            self.assertEqual(result.result["status"], EnrichmentJob.Status.FAILED)
+
+            job.refresh_from_db()
+            self.assertEqual(job.status, EnrichmentJob.Status.FAILED)
+            self.assertEqual(job.retry_count, 0)
+            self.assertIsNotNone(job.completed_at)
+            self.assertTrue(bool(job.error_message))
+
+    def test_7_and_8_retrying_creates_no_duplicate_sources_or_user_companies(self):
+        existing_company = Company.objects.create(
+            name="Stripe",
+            normalized_name="stripe",
+            website="https://stripe.com",
+            domain="stripe.com",
+        )
+        CompanySource.objects.create(
+            company=existing_company,
+            source_url="https://stripe.com",
+            source_type="USER_PROVIDED",
+        )
+        UserCompany.objects.create(user=self.user, company=existing_company)
+
+        job = EnrichmentJob.objects.create(
+            user=self.user,
+            input_company_name="Stripe",
+            input_website="https://stripe.com",
+        )
+        attempts = {"count": 0}
+
+        def retry_once(req, timeout=15):
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                raise TimeoutError("Temporary timeout")
+            return _FakeHTTPResponse(self._valid_fastapi_payload())
+
+        with (
+            patch("companies.services.enrichment.urlopen", side_effect=retry_once),
+            patch("companies.services.enrichment.validate_safe_public_url", return_value="https://stripe.com"),
+            patch(
+                "companies.services.logo_resolver._http_fetch",
+                return_value=("https://img.logo.dev/stripe.com", "image/png", b"PNG"),
+            ),
+        ):
+            run_company_enrichment_task.apply(args=[job.id])
+
+        self.assertEqual(Company.objects.filter(domain="stripe.com").count(), 1)
+        self.assertEqual(
+            CompanySource.objects.filter(company=existing_company, source_url="https://stripe.com").count(),
+            1,
+        )
+        # UserCompany has no duplicate, and source_type upgrades cleanly to OFFICIAL_WEBSITE
+        self.assertEqual(
+            UserCompany.objects.filter(user=self.user, company=existing_company).count(),
+            1,
+        )
+        self.assertEqual(
+            CompanySource.objects.get(company=existing_company, source_url="https://stripe.com").source_type,
+            "OFFICIAL_WEBSITE",
+        )
+
+    @override_settings(FASTAPI_ENRICHMENT_URL="")
+    def test_9_local_fallback_works_when_fastapi_not_configured(self):
+        job = EnrichmentJob.objects.create(
+            user=self.user,
+            input_company_name="Notion",
+            input_website="https://notion.so",
+        )
+
+        with (
+            patch("companies.services.enrichment.validate_safe_public_url", return_value="https://notion.so"),
+            patch(
+                "companies.services.logo_resolver._http_fetch",
+                return_value=("https://img.logo.dev/notion.so", "image/png", b"PNG"),
+            ),
+        ):
+            result = run_company_enrichment_task.apply(args=[job.id])
+
+        self.assertEqual(result.result["status"], EnrichmentJob.Status.COMPLETED_PARTIAL)
+        job.refresh_from_db()
+        self.assertEqual(job.company.domain, "notion.so")
+        self.assertEqual(job.retry_count, 0)
+
+    def test_10_logo_resolver_failure_does_not_fail_or_retry_enrichment(self):
+        job = EnrichmentJob.objects.create(
+            user=self.user,
+            input_company_name="Stripe",
+            input_website="https://stripe.com",
+        )
+
+        with (
+            patch(
+                "companies.services.enrichment.urlopen",
+                return_value=_FakeHTTPResponse(self._valid_fastapi_payload()),
+            ),
+            patch("companies.services.enrichment.validate_safe_public_url", return_value="https://stripe.com"),
+            patch(
+                "companies.services.enrichment.update_company_logo",
+                side_effect=RuntimeError("Logo CDN crashed"),
+            ),
+            patch.object(run_company_enrichment_task, "retry") as mock_retry,
+        ):
+            result = run_company_enrichment_task.apply(args=[job.id])
+
+        mock_retry.assert_not_called()
+        self.assertEqual(result.result["status"], EnrichmentJob.Status.COMPLETED)
+        job.refresh_from_db()
+        self.assertEqual(job.status, EnrichmentJob.Status.COMPLETED)
+        self.assertEqual(job.retry_count, 0)
