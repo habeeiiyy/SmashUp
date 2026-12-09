@@ -6,7 +6,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from django.conf import settings
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.utils import timezone
 
 from companies.models import Company, CompanySource, EnrichmentJob, UserCompany
@@ -166,36 +166,17 @@ def _compute_missing_sections(company: Company) -> list[str]:
     return missing
 
 
-def _upsert_canonical_company(
+def _update_existing_company(
+    existing: Company,
     *,
     name: str,
     normalized_name: str,
     website: str,
     domain: str | None,
     profile_data: dict,
+    now,
 ) -> Company:
-    """Create or reuse canonical Company without overwriting populated fields with blanks."""
-    now = timezone.now()
-    if domain:
-        existing = Company.objects.filter(domain=domain).first()
-    else:
-        existing = Company.objects.filter(normalized_name=normalized_name).first()
-
-    if existing is None:
-        return Company.objects.create(
-            name=name,
-            normalized_name=normalized_name,
-            website=website or (f"https://{domain}" if domain else ""),
-            domain=domain,
-            industry=profile_data.get("industry", ""),
-            location=profile_data.get("location", ""),
-            employee_count=profile_data.get("employee_count"),
-            tech_stack=profile_data.get("tech_stack") or [],
-            hiring_status=profile_data.get("hiring_status", ""),
-            description=profile_data.get("description", ""),
-            enriched_at=now,
-        )
-
+    """Update canonical Company safely without overwriting existing values with blanks."""
     existing.name = name
     existing.normalized_name = normalized_name
     if not existing.website:
@@ -218,6 +199,81 @@ def _upsert_canonical_company(
     return existing
 
 
+def _upsert_canonical_company(
+    *,
+    name: str,
+    normalized_name: str,
+    website: str,
+    domain: str | None,
+    profile_data: dict,
+) -> Company:
+    """
+    Create or reuse canonical Company safely under concurrent worker execution.
+    Uses row-level locking and IntegrityError savepoint recovery on unique domain.
+    """
+    now = timezone.now()
+    if domain:
+        existing = Company.objects.select_for_update().filter(domain=domain).first()
+        if existing is None:
+            try:
+                with transaction.atomic():
+                    return Company.objects.create(
+                        name=name,
+                        normalized_name=normalized_name,
+                        website=website or f"https://{domain}",
+                        domain=domain,
+                        industry=profile_data.get("industry", ""),
+                        location=profile_data.get("location", ""),
+                        employee_count=profile_data.get("employee_count"),
+                        tech_stack=profile_data.get("tech_stack") or [],
+                        hiring_status=profile_data.get("hiring_status", ""),
+                        description=profile_data.get("description", ""),
+                        enriched_at=now,
+                    )
+            except IntegrityError:
+                existing = Company.objects.select_for_update().get(domain=domain)
+        return _update_existing_company(
+            existing,
+            name=name,
+            normalized_name=normalized_name,
+            website=website,
+            domain=domain,
+            profile_data=profile_data,
+            now=now,
+        )
+
+    existing = (
+        Company.objects.select_for_update()
+        .filter(normalized_name=normalized_name)
+        .order_by("id")
+        .first()
+    )
+    if existing is None:
+        return Company.objects.create(
+            name=name,
+            normalized_name=normalized_name,
+            website=website,
+            domain=None,
+            industry=profile_data.get("industry", ""),
+            location=profile_data.get("location", ""),
+            employee_count=profile_data.get("employee_count"),
+            tech_stack=profile_data.get("tech_stack") or [],
+            hiring_status=profile_data.get("hiring_status", ""),
+            description=profile_data.get("description", ""),
+            enriched_at=now,
+        )
+
+    return _update_existing_company(
+        existing,
+        name=name,
+        normalized_name=normalized_name,
+        website=website,
+        domain=None,
+        profile_data=profile_data,
+        now=now,
+    )
+
+
 def _create_company_sources(company: Company, job: EnrichmentJob, sources: list) -> None:
     """Persist validated CompanySource records idempotently without duplicate rows."""
     for source in sources:
@@ -232,15 +288,15 @@ def _create_company_sources(company: Company, job: EnrichmentJob, sources: list)
             logger.warning("[Enrichment] Skipping unsafe source URL '%s': %s", raw_url, exc)
             continue
         source_type = (source.get("source_type") or UNVERIFIED_SOURCE_TYPE).strip() or UNVERIFIED_SOURCE_TYPE
-        obj, created = CompanySource.objects.get_or_create(
-            company=company,
-            source_url=safe_url,
-            defaults={
-                "job": job,
-                "source_type": source_type,
-            },
-        )
-        if not created and obj.source_type != "OFFICIAL_WEBSITE" and source_type == "OFFICIAL_WEBSITE":
+        obj = CompanySource.objects.filter(company=company, source_url=safe_url).first()
+        if obj is None:
+            CompanySource.objects.create(
+                company=company,
+                job=job,
+                source_url=safe_url,
+                source_type=source_type,
+            )
+        elif obj.source_type != "OFFICIAL_WEBSITE" and source_type == "OFFICIAL_WEBSITE":
             obj.source_type = source_type
             obj.job = job
             obj.save(update_fields=["source_type", "job"])
@@ -252,6 +308,12 @@ def execute_enrichment_job(job_id: int) -> EnrichmentJob:
     Propagates RetryableEnrichmentError so Celery can retry; records permanent failures.
     """
     job = EnrichmentJob.objects.get(pk=job_id)
+    if (
+        job.status in {EnrichmentJob.Status.COMPLETED, EnrichmentJob.Status.COMPLETED_PARTIAL}
+        and job.company_id is not None
+    ):
+        logger.info("Enrichment job %s already completed; skipping duplicate execution.", job.id)
+        return job
     job.status = EnrichmentJob.Status.RUNNING
     job.started_at = timezone.now()
     job.completed_at = None

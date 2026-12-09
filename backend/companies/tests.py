@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 import json
 from unittest.mock import MagicMock, patch
@@ -5,7 +6,8 @@ from urllib.error import HTTPError, URLError
 
 from celery.exceptions import Retry
 from django.contrib.auth.models import User
-from django.test import TestCase, override_settings
+from django.db import connections, transaction
+from django.test import TestCase, TransactionTestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 
@@ -256,17 +258,70 @@ class CompanyEnrichmentAPITests(TestCase):
         self.client = APIClient()
         self.client.force_authenticate(user=self.user)
 
-    def test_enrich_endpoint_and_polling(self):
+    def test_enrich_endpoint_dispatches_to_celery_and_stores_task_id(self):
+        fake_async_result = MagicMock(id="celery-task-123")
+        with patch(
+            "companies.views.run_company_enrichment_task.delay",
+            return_value=fake_async_result,
+        ) as mock_delay:
+            resp = self.client.post(
+                "/api/companies/enrich/",
+                {"company_name": "Stripe", "website": "https://stripe.com"},
+                format="json",
+            )
+
+        self.assertEqual(resp.status_code, 202)
+        job_id = resp.data["id"]
+        mock_delay.assert_called_once_with(job_id)
+        self.assertEqual(resp.data["status"], EnrichmentJob.Status.PENDING)
+        self.assertEqual(resp.data["task_id"], "celery-task-123")
+        self.assertIsNone(resp.data["company"])
+
+        poll_resp = self.client.get(f"/api/companies/jobs/{job_id}/")
+        self.assertEqual(poll_resp.status_code, 200)
+        self.assertEqual(poll_resp.data["status"], EnrichmentJob.Status.PENDING)
+        self.assertEqual(poll_resp.data["task_id"], "celery-task-123")
+
+    def test_dispatch_failure_does_not_execute_synchronously_and_marks_job_failed(self):
         with (
             patch(
                 "companies.views.run_company_enrichment_task.delay",
-                side_effect=ConnectionError("RabbitMQ offline in test"),
+                side_effect=ConnectionError("RabbitMQ offline"),
             ),
-            patch("companies.services.enrichment.validate_safe_public_url", return_value="https://stripe.com"),
-            patch(
-                "companies.services.logo_resolver._http_fetch",
-                return_value=("https://img.logo.dev/stripe.com", "image/png", b"PNG"),
-            ),
+            patch("companies.services.enrichment.execute_enrichment_job") as mock_execute,
+        ):
+            resp = self.client.post(
+                "/api/companies/enrich/",
+                {"company_name": "Stripe", "website": "https://stripe.com"},
+                format="json",
+            )
+
+        self.assertEqual(resp.status_code, 503)
+        mock_execute.assert_not_called()
+        self.assertEqual(Company.objects.count(), 0)
+        self.assertEqual(UserCompany.objects.count(), 0)
+
+        job_id = resp.data["id"]
+        self.assertEqual(resp.data["status"], EnrichmentJob.Status.FAILED)
+        self.assertEqual(resp.data["task_id"], "")
+        self.assertIn("RabbitMQ offline", resp.data["error_message"])
+        self.assertIsNotNone(resp.data["completed_at"])
+
+        job = EnrichmentJob.objects.get(pk=job_id)
+        self.assertEqual(job.status, EnrichmentJob.Status.FAILED)
+        self.assertIsNotNone(job.completed_at)
+        self.assertIn("RabbitMQ offline", job.error_message)
+
+        poll_resp = self.client.get(f"/api/companies/jobs/{job_id}/")
+        self.assertEqual(poll_resp.status_code, 200)
+        self.assertEqual(poll_resp.data["status"], EnrichmentJob.Status.FAILED)
+        self.assertIn("RabbitMQ offline", poll_resp.data["error_message"])
+
+    def test_successful_enrichment_via_celery_task_and_polling_unchanged(self):
+        fake_async_result = MagicMock(id="celery-task-456")
+        with patch(
+            "companies.views.run_company_enrichment_task.delay",
+            return_value=fake_async_result,
         ):
             resp = self.client.post(
                 "/api/companies/enrich/",
@@ -276,18 +331,28 @@ class CompanyEnrichmentAPITests(TestCase):
 
         self.assertEqual(resp.status_code, 202)
         job_id = resp.data["id"]
-        self.assertEqual(resp.data["company"]["name"], "Stripe")
-        self.assertEqual(resp.data["company"]["logo_source"], Company.LogoSource.LOGO_DEV)
-        self.assertEqual(resp.data["company"]["logo_status"], Company.LogoStatus.FOUND)
-        self.assertEqual(resp.data["company"]["logo_initials"], "S")
+
+        with (
+            patch("companies.services.enrichment.validate_safe_public_url", return_value="https://stripe.com"),
+            patch(
+                "companies.services.logo_resolver._http_fetch",
+                return_value=("https://img.logo.dev/stripe.com", "image/png", b"PNG"),
+            ),
+        ):
+            run_company_enrichment_task.apply(args=[job_id])
 
         poll_resp = self.client.get(f"/api/companies/jobs/{job_id}/")
         self.assertEqual(poll_resp.status_code, 200)
+        self.assertEqual(poll_resp.data["status"], EnrichmentJob.Status.COMPLETED_PARTIAL)
+        self.assertEqual(poll_resp.data["company"]["name"], "Stripe")
         self.assertEqual(poll_resp.data["company"]["domain"], "stripe.com")
+        self.assertEqual(poll_resp.data["company"]["logo_source"], Company.LogoSource.LOGO_DEV)
+        self.assertEqual(poll_resp.data["company"]["logo_status"], Company.LogoStatus.FOUND)
+        self.assertEqual(poll_resp.data["company"]["logo_initials"], "S")
         self.assertTrue(
             UserCompany.objects.filter(
                 user=self.user,
-                company_id=resp.data["company"]["id"],
+                company_id=poll_resp.data["company"]["id"],
             ).exists()
         )
 
@@ -916,3 +981,147 @@ class CeleryRetryAndIdempotencyTests(TestCase):
         job.refresh_from_db()
         self.assertEqual(job.status, EnrichmentJob.Status.COMPLETED)
         self.assertEqual(job.retry_count, 0)
+
+    @override_settings(FASTAPI_ENRICHMENT_URL="")
+    def test_duplicate_task_execution_is_idempotent(self):
+        job = EnrichmentJob.objects.create(
+            user=self.user,
+            input_company_name="Idempotent Co",
+            input_website="https://idempotent.io",
+        )
+
+        with (
+            patch("companies.services.enrichment.validate_safe_public_url", return_value="https://idempotent.io"),
+            patch(
+                "companies.services.logo_resolver._http_fetch",
+                return_value=("https://img.logo.dev/idempotent.io", "image/png", b"PNG"),
+            ),
+        ):
+            first = run_company_enrichment_task.apply(args=[job.id])
+            second = run_company_enrichment_task.apply(args=[job.id])
+
+        self.assertEqual(first.result["status"], EnrichmentJob.Status.COMPLETED_PARTIAL)
+        self.assertEqual(second.result["status"], EnrichmentJob.Status.COMPLETED_PARTIAL)
+        self.assertEqual(Company.objects.filter(domain="idempotent.io").count(), 1)
+        company = Company.objects.get(domain="idempotent.io")
+        self.assertEqual(
+            CompanySource.objects.filter(company=company, source_url="https://idempotent.io").count(),
+            1,
+        )
+        self.assertEqual(
+            UserCompany.objects.filter(user=self.user, company=company).count(),
+            1,
+        )
+
+    def test_unexpected_error_in_celery_task_marks_job_failed_not_stuck(self):
+        job = EnrichmentJob.objects.create(
+            user=self.user,
+            input_company_name="CrashCo",
+            status=EnrichmentJob.Status.RUNNING,
+        )
+
+        with (
+            patch("companies.tasks.execute_enrichment_job", side_effect=RuntimeError("Unexpected crash")),
+            patch.object(run_company_enrichment_task, "retry") as mock_retry,
+        ):
+            result = run_company_enrichment_task.apply(args=[job.id])
+
+        mock_retry.assert_not_called()
+        self.assertEqual(result.result["status"], EnrichmentJob.Status.FAILED)
+        job.refresh_from_db()
+        self.assertEqual(job.status, EnrichmentJob.Status.FAILED)
+        self.assertIsNotNone(job.completed_at)
+        self.assertIn("Unexpected crash", job.error_message)
+
+    def test_upsert_recovers_from_integrity_error_race_and_preserves_data(self):
+        existing = Company.objects.create(
+            name="Race Co",
+            normalized_name="race co",
+            website="https://race.io",
+            domain="race.io",
+            industry="FinTech",
+            description="Already enriched",
+        )
+
+        # Simulate stale pre-insert read returning None so Company.objects.create hits real PostgreSQL IntegrityError.
+        real_select_for_update = Company.objects.select_for_update
+
+        def stale_first_lookup(*args, **kwargs):
+            qs = real_select_for_update(*args, **kwargs)
+            if not getattr(stale_first_lookup, "called", False):
+                stale_first_lookup.called = True
+                return Company.objects.none()
+            return qs
+
+        with (
+            transaction.atomic(),
+            patch.object(Company.objects, "select_for_update", side_effect=stale_first_lookup),
+        ):
+            resolved = _upsert_canonical_company(
+                name="Race Co",
+                normalized_name="race co",
+                website="https://race.io",
+                domain="race.io",
+                profile_data={},
+            )
+
+        self.assertEqual(resolved.id, existing.id)
+        self.assertEqual(Company.objects.filter(domain="race.io").count(), 1)
+        resolved.refresh_from_db()
+        self.assertEqual(resolved.industry, "FinTech")
+        self.assertEqual(resolved.description, "Already enriched")
+
+
+@override_settings(
+    FASTAPI_ENRICHMENT_URL="",
+    LOGO_DEV_PUBLISHABLE_KEY="pk_test_dummy",
+    BRANDFETCH_CLIENT_ID="",
+)
+class ConcurrentEnrichmentTransactionTests(TransactionTestCase):
+    def test_concurrent_enrichment_creates_one_canonical_company(self):
+        user_a = User.objects.create_user(username="worker_a", password="StrongPassword123!")
+        user_b = User.objects.create_user(username="worker_b", password="StrongPassword123!")
+        job_a = EnrichmentJob.objects.create(
+            user=user_a,
+            input_company_name="Concurrent Co",
+            input_website="https://concurrent.com",
+        )
+        job_b = EnrichmentJob.objects.create(
+            user=user_b,
+            input_company_name="Concurrent Co",
+            input_website="https://concurrent.com",
+        )
+
+        def run_job(job_id: int):
+            try:
+                return execute_enrichment_job(job_id)
+            finally:
+                connections.close_all()
+
+        with (
+            patch("companies.services.enrichment.validate_safe_public_url", return_value="https://concurrent.com"),
+            patch(
+                "companies.services.logo_resolver._http_fetch",
+                return_value=("https://img.logo.dev/concurrent.com", "image/png", b"PNG"),
+            ),
+        ):
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                fut_a = executor.submit(run_job, job_a.id)
+                fut_b = executor.submit(run_job, job_b.id)
+                res_a = fut_a.result()
+                res_b = fut_b.result()
+
+        self.assertEqual(res_a.status, EnrichmentJob.Status.COMPLETED_PARTIAL)
+        self.assertEqual(res_b.status, EnrichmentJob.Status.COMPLETED_PARTIAL)
+        self.assertEqual(Company.objects.filter(domain="concurrent.com").count(), 1)
+
+        company = Company.objects.get(domain="concurrent.com")
+        self.assertEqual(res_a.company_id, company.id)
+        self.assertEqual(res_b.company_id, company.id)
+        self.assertEqual(
+            CompanySource.objects.filter(company=company, source_url="https://concurrent.com").count(),
+            1,
+        )
+        self.assertEqual(UserCompany.objects.filter(company=company).count(), 2)
+        self.assertTrue(UserCompany.objects.filter(user=user_a, company=company).exists())
+        self.assertTrue(UserCompany.objects.filter(user=user_b, company=company).exists())

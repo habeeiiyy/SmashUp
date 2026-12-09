@@ -13,10 +13,6 @@ from companies.serializers import (
     EnrichmentJobSerializer,
     EnrichmentRequestSerializer,
 )
-from companies.services.enrichment import (
-    RetryableEnrichmentError,
-    execute_enrichment_job,
-)
 from companies.services.logo_resolver import update_company_logo
 from companies.tasks import run_company_enrichment_task
 
@@ -41,19 +37,19 @@ def enrich_company_api(request):
         job.task_id = str(getattr(async_result, "id", "") or "")
         job.save(update_fields=["task_id"])
     except Exception as exc:
-        logger.warning(
-            "[EnrichmentAPI] Celery broker unavailable (%s); running job %s synchronously.",
-            exc,
+        logger.exception(
+            "[EnrichmentAPI] Failed to dispatch Celery task for job %s: %s",
             job.id,
+            exc,
         )
-        print(f"[EnrichmentAPI] Celery broker unavailable ({exc}); running job {job.id} inline.")
-        try:
-            job = execute_enrichment_job(job.id)
-        except RetryableEnrichmentError as retry_exc:
-            job.status = EnrichmentJob.Status.FAILED
-            job.error_message = str(retry_exc)
-            job.completed_at = timezone.now()
-            job.save(update_fields=["status", "error_message", "completed_at"])
+        job.status = EnrichmentJob.Status.FAILED
+        job.error_message = f"Failed to enqueue enrichment task: {exc}"
+        job.completed_at = timezone.now()
+        job.save(update_fields=["status", "error_message", "completed_at"])
+        return Response(
+            EnrichmentJobSerializer(job).data,
+            status=status.HTTP_503_SERVICE_UNAVAILABLE,
+        )
 
     return Response(EnrichmentJobSerializer(job).data, status=status.HTTP_202_ACCEPTED)
 

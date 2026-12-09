@@ -101,3 +101,20 @@ def run_company_enrichment_task(self, enrichment_job_id: int):
                 "error_message": str(exc),
                 "retry_count": current_retries,
             }
+    except Exception as exc:
+        logger.exception(
+            "Enrichment job %s failed with unexpected unrecoverable error: %s",
+            enrichment_job_id,
+            exc,
+        )
+        _mark_job_failed(
+            enrichment_job_id,
+            retry_count=current_retries,
+            error_message=str(exc),
+        )
+        return {
+            "job_id": enrichment_job_id,
+            "status": EnrichmentJob.Status.FAILED,
+            "error_message": str(exc),
+            "retry_count": current_retries,
+        }
