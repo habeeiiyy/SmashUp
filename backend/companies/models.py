@@ -1,5 +1,6 @@
 from django.conf import settings
 from django.db import models
+from django.db.models import Q
 
 
 class Company(models.Model):
@@ -48,6 +49,13 @@ class Company(models.Model):
 
     class Meta:
         ordering = ["-updated_at"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["normalized_name"],
+                condition=Q(domain__isnull=True),
+                name="unique_domainless_normalized_name",
+            )
+        ]
 
     def __str__(self):
         return self.name

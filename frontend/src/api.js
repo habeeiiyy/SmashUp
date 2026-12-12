@@ -1,6 +1,7 @@
 import axios from 'axios';
 
-const API_BASE = 'http://127.0.0.1:8000/api';
+const rawApiBase = (import.meta.env.VITE_API_BASE_URL || '/api').trim();
+const API_BASE = rawApiBase.replace(/\/+$/, '') || '/api';
 
 const api = axios.create({
   baseURL: API_BASE,

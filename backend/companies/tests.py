@@ -1,12 +1,13 @@
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 import json
+import threading
 from unittest.mock import MagicMock, patch
 from urllib.error import HTTPError, URLError
 
 from celery.exceptions import Retry
 from django.contrib.auth.models import User
-from django.db import connections, transaction
+from django.db import IntegrityError, connections, transaction
 from django.test import TestCase, TransactionTestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
@@ -1125,3 +1126,190 @@ class ConcurrentEnrichmentTransactionTests(TransactionTestCase):
         self.assertEqual(UserCompany.objects.filter(company=company).count(), 2)
         self.assertTrue(UserCompany.objects.filter(user=user_a, company=company).exists())
         self.assertTrue(UserCompany.objects.filter(user=user_b, company=company).exists())
+
+    def test_concurrent_domainless_enrichment_creates_one_canonical_company(self):
+        user_a = User.objects.create_user(username="stealth_a", password="StrongPassword123!")
+        user_b = User.objects.create_user(username="stealth_b", password="StrongPassword123!")
+        job_a = EnrichmentJob.objects.create(
+            user=user_a,
+            input_company_name="Concurrent Stealth",
+            input_website="",
+        )
+        job_b = EnrichmentJob.objects.create(
+            user=user_b,
+            input_company_name="Concurrent Stealth",
+            input_website="",
+        )
+
+        barrier = threading.Barrier(2)
+
+        def run_job(job_id: int):
+            try:
+                barrier.wait(timeout=5)
+                return execute_enrichment_job(job_id)
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            fut_a = executor.submit(run_job, job_a.id)
+            fut_b = executor.submit(run_job, job_b.id)
+            res_a = fut_a.result()
+            res_b = fut_b.result()
+
+        self.assertEqual(res_a.status, EnrichmentJob.Status.COMPLETED_PARTIAL)
+        self.assertEqual(res_b.status, EnrichmentJob.Status.COMPLETED_PARTIAL)
+        self.assertEqual(
+            Company.objects.filter(normalized_name="concurrent stealth", domain__isnull=True).count(),
+            1,
+        )
+
+        company = Company.objects.get(normalized_name="concurrent stealth", domain__isnull=True)
+        self.assertIsNone(company.domain)
+        self.assertEqual(company.website, "")
+        self.assertEqual(res_a.company_id, company.id)
+        self.assertEqual(res_b.company_id, company.id)
+        self.assertEqual(UserCompany.objects.filter(company=company).count(), 2)
+
+
+class DomainlessCompanyUpsertTests(TestCase):
+    def test_create_company_without_domain(self):
+        with transaction.atomic():
+            company = _upsert_canonical_company(
+                name="Stealth Alpha",
+                normalized_name="stealth alpha",
+                website="",
+                domain=None,
+                profile_data={"industry": "AI"},
+            )
+
+        self.assertIsNone(company.domain)
+        self.assertEqual(company.website, "")
+        self.assertEqual(company.industry, "AI")
+        self.assertEqual(Company.objects.filter(normalized_name="stealth alpha").count(), 1)
+
+    def test_reuse_existing_domainless_company_and_preserve_data(self):
+        with transaction.atomic():
+            first = _upsert_canonical_company(
+                name="Stealth Beta",
+                normalized_name="stealth beta",
+                website="",
+                domain=None,
+                profile_data={"industry": "FinTech", "description": "Initial"},
+            )
+            second = _upsert_canonical_company(
+                name="Stealth Beta",
+                normalized_name="stealth beta",
+                website="",
+                domain=None,
+                profile_data={"location": "London"},
+            )
+
+        self.assertEqual(first.id, second.id)
+        self.assertEqual(Company.objects.filter(normalized_name="stealth beta").count(), 1)
+        second.refresh_from_db()
+        self.assertEqual(second.industry, "FinTech")
+        self.assertEqual(second.description, "Initial")
+        self.assertEqual(second.location, "London")
+
+    def test_create_two_domainless_companies_with_different_normalized_names(self):
+        with transaction.atomic():
+            c1 = _upsert_canonical_company(
+                name="Alpha Labs",
+                normalized_name="alpha labs",
+                website="",
+                domain=None,
+                profile_data={},
+            )
+            c2 = _upsert_canonical_company(
+                name="Beta Labs",
+                normalized_name="beta labs",
+                website="",
+                domain=None,
+                profile_data={},
+            )
+
+        self.assertNotEqual(c1.id, c2.id)
+        self.assertEqual(Company.objects.filter(domain__isnull=True).count(), 2)
+
+    def test_db_constraint_prevents_duplicate_domainless_companies(self):
+        Company.objects.create(
+            name="Acme",
+            normalized_name="acme",
+            website="",
+            domain=None,
+        )
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                Company.objects.create(
+                    name="Acme Duplicate",
+                    normalized_name="acme",
+                    website="",
+                    domain=None,
+                )
+
+    def test_companies_with_different_domains_can_share_normalized_name(self):
+        c1 = Company.objects.create(
+            name="Acme",
+            normalized_name="acme",
+            website="https://acme.com",
+            domain="acme.com",
+        )
+        c2 = Company.objects.create(
+            name="Acme",
+            normalized_name="acme",
+            website="https://acme.io",
+            domain="acme.io",
+        )
+
+        self.assertNotEqual(c1.id, c2.id)
+        self.assertEqual(Company.objects.filter(normalized_name="acme").count(), 2)
+
+    def test_upsert_recovers_from_integrity_error_in_domainless_branch(self):
+        existing = Company.objects.create(
+            name="Stealth Race",
+            normalized_name="stealth race",
+            website="",
+            domain=None,
+            industry="Robotics",
+        )
+
+        real_select_for_update = Company.objects.select_for_update
+
+        def stale_first_lookup(*args, **kwargs):
+            qs = real_select_for_update(*args, **kwargs)
+            if not getattr(stale_first_lookup, "called", False):
+                stale_first_lookup.called = True
+                return Company.objects.none()
+            return qs
+
+        with (
+            transaction.atomic(),
+            patch.object(Company.objects, "select_for_update", side_effect=stale_first_lookup),
+        ):
+            resolved = _upsert_canonical_company(
+                name="Stealth Race",
+                normalized_name="stealth race",
+                website="",
+                domain=None,
+                profile_data={"location": "Boston"},
+            )
+
+        self.assertEqual(resolved.id, existing.id)
+        self.assertEqual(
+            Company.objects.filter(normalized_name="stealth race", domain__isnull=True).count(),
+            1,
+        )
+        resolved.refresh_from_db()
+        self.assertEqual(resolved.industry, "Robotics")
+        self.assertEqual(resolved.location, "Boston")
+
+    def test_upsert_reraises_unrelated_integrity_error_in_domainless_branch(self):
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                _upsert_canonical_company(
+                    name=None,  # violates NOT NULL constraint on Company.name
+                    normalized_name="nonexistent-stealth",
+                    website="",
+                    domain=None,
+                    profile_data={},
+                )

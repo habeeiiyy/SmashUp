@@ -249,19 +249,29 @@ def _upsert_canonical_company(
         .first()
     )
     if existing is None:
-        return Company.objects.create(
-            name=name,
-            normalized_name=normalized_name,
-            website=website,
-            domain=None,
-            industry=profile_data.get("industry", ""),
-            location=profile_data.get("location", ""),
-            employee_count=profile_data.get("employee_count"),
-            tech_stack=profile_data.get("tech_stack") or [],
-            hiring_status=profile_data.get("hiring_status", ""),
-            description=profile_data.get("description", ""),
-            enriched_at=now,
-        )
+        try:
+            with transaction.atomic():
+                return Company.objects.create(
+                    name=name,
+                    normalized_name=normalized_name,
+                    website=website,
+                    domain=None,
+                    industry=profile_data.get("industry", ""),
+                    location=profile_data.get("location", ""),
+                    employee_count=profile_data.get("employee_count"),
+                    tech_stack=profile_data.get("tech_stack") or [],
+                    hiring_status=profile_data.get("hiring_status", ""),
+                    description=profile_data.get("description", ""),
+                    enriched_at=now,
+                )
+        except IntegrityError:
+            existing = (
+                Company.objects.select_for_update()
+                .filter(normalized_name=normalized_name, domain__isnull=True)
+                .first()
+            )
+            if existing is None:
+                raise
 
     return _update_existing_company(
         existing,
